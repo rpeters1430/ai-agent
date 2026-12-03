@@ -579,6 +579,9 @@ app.post('/api/sessions', wrap(async (req, res) => {
     // Local Ollama or custom OpenAI-compatible provider model (validated: no quotes/spaces)
     if (model && ollama.OLLAMA_CLI_KEYS.includes(agent)) {
       if (!ollama.MODEL_RE.test(model)) throw new Error('invalid model');
+      if (agent === 'pi' || agent === 'opencode') {
+        await ollama.syncCustomProviderForModel(model);
+      }
       cmd = ollama.buildInteractiveCmd(agent, model, { yolo });
       label += ` · ${model}`;
     }

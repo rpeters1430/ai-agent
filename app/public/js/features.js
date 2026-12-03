@@ -179,7 +179,13 @@ function wireFeatureEvents() {
     $('#providerDiscoverMsg').textContent = 'Querying /models…';
     const r = await api('POST', '/api/providers/discover', { id: f.id.value, baseUrl: f.baseUrl.value, apiKey: f.apiKey.value });
     f.models.value = (r.models || []).join('\n');
-    $('#providerDiscoverMsg').textContent = `Found ${r.models.length} model(s).`;
+    const meta = r.modelMeta || {};
+    f.dataset.modelMeta = JSON.stringify(meta);
+    const ctxs = Object.values(meta).map((m) => m.contextWindow).filter(Boolean).sort((a, b) => a - b);
+    const ctxNote = ctxs.length
+      ? ` — ${ctxs.length} with server context (${Math.round(ctxs[0] / 1024)}k${ctxs[ctxs.length - 1] !== ctxs[0] ? `–${Math.round(ctxs[ctxs.length - 1] / 1024)}k` : ''})`
+      : '';
+    $('#providerDiscoverMsg').textContent = `Found ${r.models.length} model(s)${ctxNote}.`;
   }));
   $('#providerForm')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -191,7 +197,7 @@ function wireFeatureEvents() {
       ].filter(([, name]) => f[name]?.checked).map(([k]) => k);
       await api('POST', '/api/providers', {
         id: f.id.value, name: f.name.value, baseUrl: f.baseUrl.value,
-        apiKey: f.apiKey.value, contextWindow: Number(f.contextWindow.value) || 32768, models: f.models.value,
+        apiKey: f.apiKey.value, contextWindow: Number(f.contextWindow.value) || 32768, models: f.models.value, modelMeta,
       });
       if (targets.length) {
         await api('POST', `/api/providers/${encodeURIComponent(f.id.value.trim().toLowerCase())}/apply`, { targets });

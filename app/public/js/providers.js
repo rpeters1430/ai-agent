@@ -4,6 +4,21 @@ import { OLLAMA_CLIS_ORDER } from './agentinfo.js';
 import { ollamaState, renderLaunchModels } from './ollama.js';
 import { showNoticeToast } from './upload.js';
 
+function fmtCtx(n) {
+  if (!n) return '';
+  return n >= 1048576 && n % 1048576 === 0 ? `${n / 1048576}M`
+    : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n);
+}
+
+function summarizeProviderCtx(p) {
+  const meta = p.modelMeta || {};
+  const ctxs = [...new Set((p.models || []).map((m) => meta[m]?.contextWindow || p.contextWindow || 32768))].sort((a, b) => a - b);
+  if (!ctxs.length) return fmtCtx(p.contextWindow || 32768);
+  const range = ctxs.length === 1 ? fmtCtx(ctxs[0]) : `${fmtCtx(ctxs[0])}–${fmtCtx(ctxs[ctxs.length - 1])}`;
+  const detected = (p.models || []).filter((m) => meta[m]?.contextWindow).length;
+  return detected ? `${range} ctx (${detected}/${p.models.length} from server)` : `${range} ctx (fallback)`;
+}
+
 let customProvidersState = [];
 async function loadCustomProviders() {
   const box = $('#customProviders');
@@ -23,7 +38,7 @@ async function loadCustomProviders() {
         h('span', { class: 'badge' }, p.id),
         p.hasKey && h('span', { class: 'badge live' }, 'API key'),
         h('span', { class: 'spacer' }),
-        h('span', { class: 'meta' }, `${p.models.length} model(s)`)),
+        h('span', { class: 'meta' }, `${p.models.length} model(s) · ${summarizeProviderCtx(p)}`)),
       h('div', { class: 'meta' }, p.baseUrl),
       h('div', { class: 'actions' },
         h('button', { class: 'tonal', onclick: (e) => busy(e.target, async () => {
@@ -50,6 +65,7 @@ function openProviderDlg(p) {
   f.apiKey.value = p?.hasKey ? p.apiKey : '';
   f.contextWindow.value = String(p?.contextWindow || 32768);
   f.models.value = (p?.models || []).join('\n');
+  f.dataset.modelMeta = JSON.stringify(p?.modelMeta || {});
   $('#providerDiscoverMsg').textContent = '';
   $('#providerDlg').showModal();
 }

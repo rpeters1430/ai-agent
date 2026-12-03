@@ -111,3 +111,119 @@ test('multi-CLI Ollama builders generate valid Codex TOML and Cline interactive 
     else process.env.OLLAMA_URL = orig;
   }
 });
+
+test('parseProviderModelsPayload extracts per-model context and capabilities from llama-swap/vLLM/LM Studio', () => {
+  const payload = {
+    data: [
+      {
+        id: 'Ornith-1.5-9B-Q8_0',
+        context_length: 65536,
+        context_window: 65536,
+        capabilities: { function_calling: true, vision: true },
+        meta: { n_ctx: 65536, llamaswap: { type: 'model', upstream: 'llama-server' } },
+      },
+      {
+        id: 'unloaded-with-meta',
+        meta: { llamaswap: { type: 'model', context_window: 49152, n_ctx: 49152 } },
+      },
+      {
+        id: 'vllm-reasoning',
+        max_model_len: 32768,
+        capabilities: { reasoning: true },
+      },
+      {
+        id: 'plain-model',
+      },
+    ],
+  };
+  const { models, modelMeta } = parseProviderModelsPayload(payload);
+  assert.deepEqual(models, ['Ornith-1.5-9B-Q8_0', 'plain-model', 'unloaded-with-meta', 'vllm-reasoning']);
+  assert.deepEqual(modelMeta['Ornith-1.5-9B-Q8_0'], { contextWindow: 65536, vision: true });
+  assert.deepEqual(modelMeta['unloaded-with-meta'], { contextWindow: 49152 });
+  assert.deepEqual(modelMeta['vllm-reasoning'], { contextWindow: 32768, reasoning: true });
+  assert.equal(modelMeta['plain-model'], undefined);
+});
+
+test('piCompactionForContext scales reserveTokens and keepRecentTokens for small/medium windows', () => {
+  const c16 = piCompactionForContext(16384);
+  assert.equal(c16.reserveTokens, 5120);
+  assert.equal(c16.keepRecentTokens, 2048);
+
+  const c32 = piCompactionForContext(32768);
+  assert.equal(c32.reserveTokens, 10240);
+  assert.equal(c32.keepRecentTokens, 7168);
+  // Trigger (22528) leaves >4096 safety room and >8900 system + keepRecentTokens so cut point exists
+  assert.ok(32768 - c32.reserveTokens < 32768 - 4096);
+  assert.ok(32768 - c32.reserveTokens - 9000 > c32.keepRecentTokens);
+
+  const c64 = piCompactionForContext(65536);
+  assert.equal(c64.reserveTokens, 16384);
+  assert.equal(c64.keepRecentTokens, 16384);
+
+  assert.equal(piCompactionForContext(131072), null);
+});
+
+test('applyCustomProvider syncs live /v1/models context and writes Pi compaction overrides', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const http = require('http');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-prov-test-'));
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        data: [
+          { id: 'big-64k', context_window: 65536, capabilities: { vision: true } },
+          { id: 'small-32k', meta: { llamaswap: { context_window: 32768 } } },
+        ],
+      }));
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const origHome = process.env.HOME;
+  const origPiDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.HOME = tmpHome;
+    delete process.env.PI_CODING_AGENT_DIR;
+    delete require.cache[require.resolve('../ollama')];
+    const mod = require('../ollama');
+    const provider = {
+      id: 'llama',
+      name: 'llama',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: '',
+      contextWindow: 32768,
+      models: ['big-64k', 'small-32k', 'fallback-only'],
+    };
+    fs.mkdirSync(path.join(tmpHome, '.agent-hub'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, '.agent-hub', 'settings.json'), JSON.stringify({ customProviders: [provider] }));
+
+    const result = await mod.applyCustomProvider(provider, ['opencode', 'pi'], { sync: true });
+    assert.equal(result.synced, true);
+
+    const piModels = JSON.parse(fs.readFileSync(path.join(tmpHome, '.pi', 'agent', 'models.json'), 'utf8'));
+    const byId = Object.fromEntries(piModels.providers.llama.models.map((m) => [m.id, m]));
+    assert.equal(byId['big-64k'].contextWindow, 65536);
+    assert.deepEqual(byId['big-64k'].input, ['text', 'image']);
+    assert.equal(byId['small-32k'].contextWindow, 32768);
+    assert.equal(byId['fallback-only'].contextWindow, 32768);
+
+    const oc = JSON.parse(fs.readFileSync(path.join(tmpHome, '.config', 'opencode', 'opencode.json'), 'utf8'));
+    assert.equal(oc.provider.llama.models['big-64k'].limit.context, 65536);
+    assert.equal(oc.provider.llama.models['small-32k'].limit.context, 32768);
+
+    const piSettings = JSON.parse(fs.readFileSync(path.join(tmpHome, '.pi', 'agent', 'settings.json'), 'utf8'));
+    assert.deepEqual(piSettings.compaction.modelOverrides['llama/big-64k'], { reserveTokens: 16384, keepRecentTokens: 16384 });
+    assert.deepEqual(piSettings.compaction.modelOverrides['llama/small-32k'], { reserveTokens: 10240, keepRecentTokens: 7168 });
+  } finally {
+    srv.close();
+    process.env.HOME = origHome;
+    if (origPiDir !== undefined) process.env.PI_CODING_AGENT_DIR = origPiDir;
+    delete require.cache[require.resolve('../ollama')];
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
