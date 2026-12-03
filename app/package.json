@@ -13,18 +13,18 @@
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-web-links": "0.12.0",
-    "@xterm/xterm": "5.5.0",
-    "express": "4.22.3",
+    "@xterm/xterm": "6.0.0",
+    "express": "5.3.0",
     "node-pty": "1.1.0",
-    "ws": "8.23.0"
+    "ws": "8.23.1"
   },
   "engines": {
     "node": ">=22"
   },
   "devDependencies": {
-    "@eslint/js": "9.39.5",
-    "eslint": "9.39.5",
-    "globals": "17.14.0",
-    "playwright-core": "1.63.0"
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "playwright-core": "1.65.2"
   }
 }

@@ -1,6 +1,6 @@
 services:
   agent-hub:
-    image: ${AGENT_HUB_IMAGE:-ghcr.io/rpeters1430/ai-agent:latest}
+    image: ${AGENT_HUB_IMAGE:-ghcr.io/rpeters1430/ai-agent:latest@sha256:8fa191f3e30fc5c6afea912ae22e24dd2585261d53e4be73cea7c4bcc2a0e03a}
     container_name: agent-hub
     hostname: agent-hub
     shm_size: "1gb"
@@ -20,8 +20,6 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
-      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-}
       - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       # Optional: preset Ollama server (can also be set in the UI)
