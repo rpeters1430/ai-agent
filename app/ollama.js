@@ -244,12 +244,47 @@ function configureOpenCode(base, models, def) {
   writeJson(OPENCODE_FILE, cfg);
 }
 
+function piCompactionForContext(ctx) {
+  const n = Number(ctx);
+  if (!Number.isFinite(n) || n <= 0 || n >= 100000) return null;
+  const round1k = (v) => Math.round(v / 1024) * 1024;
+  const reserveTokens = Math.min(16384, Math.max(4096, round1k(n * 0.3)));
+  const keepRecentTokens = Math.min(16384, Math.max(2048, round1k((n - reserveTokens - 8192) * 0.5)));
+  return { reserveTokens, keepRecentTokens };
+}
+
+function syncPiCompaction(providerId, modelsWithCtx) {
+  const s = readJson(PI_SETTINGS_FILE, {});
+  const prefix = `${providerId}/`;
+  const prevOverrides = (s.compaction && typeof s.compaction.modelOverrides === 'object' && s.compaction.modelOverrides)
+    ? s.compaction.modelOverrides
+    : {};
+  const nextOverrides = {};
+  for (const [k, v] of Object.entries(prevOverrides)) {
+    if (!k.startsWith(prefix)) nextOverrides[k] = v;
+  }
+  for (const m of modelsWithCtx || []) {
+    const ov = piCompactionForContext(m.contextWindow);
+    if (ov) nextOverrides[`${providerId}/${m.id}`] = ov;
+  }
+  if (JSON.stringify(prevOverrides) === JSON.stringify(nextOverrides)) return;
+  if (Object.keys(nextOverrides).length) {
+    s.compaction = { ...(s.compaction || {}), modelOverrides: nextOverrides };
+  } else if (s.compaction?.modelOverrides) {
+    delete s.compaction.modelOverrides;
+    if (!Object.keys(s.compaction).length) delete s.compaction;
+  }
+  writeJson(PI_SETTINGS_FILE, s);
+}
+
 function configurePi(base, models, def) {
   const cfg = readJson(PI_MODELS_FILE, {});
   cfg.$schema ||= 'https://pi.dev/schemas/models.schema.json';
   cfg.providers ||= {};
-  cfg.providers[PROVIDER_ID] = piProvider(base, models);
+  const prov = piProvider(base, models);
+  cfg.providers[PROVIDER_ID] = prov;
   writeJson(PI_MODELS_FILE, cfg);
+  syncPiCompaction(PROVIDER_ID, prov.models);
   const s = readJson(PI_SETTINGS_FILE, {});
   if (def) { s.defaultProvider = PROVIDER_ID; s.defaultModel = def; writeJson(PI_SETTINGS_FILE, s); }
   else if (s.defaultProvider === PROVIDER_ID && !models.some((m) => m.name === s.defaultModel)) {
@@ -556,7 +591,6 @@ function register(app, wrap) {
 
   // ---- Custom OpenAI-Compatible Providers (LM Studio, llama.cpp, vLLM, OpenRouter, DeepSeek, etc.) ----
   const PROV_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-  const customProviders = () => Array.isArray(settings().customProviders) ? settings().customProviders : [];
   const maskKey = (k) => (!k ? '' : k.length <= 8 ? '••••' : `${k.slice(0, 4)}••••${k.slice(-4)}`);
 
   app.get('/api/providers', wrap(async (req, res) => {
@@ -572,15 +606,8 @@ function register(app, wrap) {
     if (!apiKey || apiKey.includes('••••')) {
       apiKey = customProviders().find((p) => p.id === id)?.apiKey || '';
     }
-    const r = await fetch(`${baseUrl}/models`, {
-      headers: { Accept: 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!r.ok) throw new Error(`Provider /models returned HTTP ${r.status}`);
-    const body = await r.json();
-    const raw = Array.isArray(body?.data) ? body.data : (Array.isArray(body) ? body : []);
-    const models = raw.map((m) => String(m.id || m.name || '')).filter((m) => m && MODEL_RE.test(m)).sort();
-    res.json({ ok: true, models });
+    const { models, modelMeta } = await fetchProviderModels(baseUrl, apiKey);
+    res.json({ ok: true, models, modelMeta });
   }));
 
   app.post('/api/providers', wrap(async (req, res) => {
@@ -598,7 +625,18 @@ function register(app, wrap) {
     const models = (Array.isArray(b.models) ? b.models : String(b.models || '').split(/[\n,]+/))
       .map((s) => String(s).trim()).filter(Boolean);
     if (models.some((m) => !MODEL_RE.test(m))) throw new Error('One or more model IDs contain invalid characters');
-    const entry = { id, name, baseUrl, apiKey, contextWindow: ctxLen, models: [...new Set(models)] };
+    const uniqueModels = [...new Set(models)];
+    const prevMeta = sanitizeModelMeta(prev?.modelMeta);
+    const incomingMeta = b.modelMeta !== undefined ? sanitizeModelMeta(b.modelMeta) : {};
+    const mergedMeta = {};
+    for (const m of uniqueModels) {
+      const merged = { ...(prevMeta[m] || {}), ...(incomingMeta[m] || {}) };
+      if (Object.keys(merged).length) mergedMeta[m] = merged;
+    }
+    const entry = {
+      id, name, baseUrl, apiKey, contextWindow: ctxLen, models: uniqueModels,
+      ...(Object.keys(mergedMeta).length ? { modelMeta: mergedMeta } : {}),
+    };
     const next = list.filter((p) => p.id !== id).concat(entry);
     saveSettings({ customProviders: next });
     res.json({ ok: true, provider: { ...entry, apiKey: maskKey(entry.apiKey), hasKey: !!entry.apiKey } });
@@ -612,34 +650,14 @@ function register(app, wrap) {
       .filter((t) => t === 'opencode' || t === 'pi');
     if (!targets.length) throw new Error('Pick OpenCode and/or Pi');
     if (!p.models.length) throw new Error('Add at least one model ID to this provider first');
-    const ctxLen = p.contextWindow || 32768;
-    const outMax = Math.min(8192, Math.floor(ctxLen / 2));
-
-    if (targets.includes('opencode')) {
-      const cfg = readJson(OPENCODE_FILE, {});
-      cfg.$schema ||= 'https://opencode.ai/config.json';
-      cfg.provider ||= {};
-      cfg.provider[id] = {
-        npm: '@ai-sdk/openai-compatible',
-        name: p.name,
-        options: { baseURL: p.baseUrl, ...(p.apiKey ? { apiKey: p.apiKey } : {}) },
-        models: Object.fromEntries(p.models.map((m) => [m, { name: m, tool_call: true, limit: { context: ctxLen, output: outMax } }])),
-      };
-      writeJson(OPENCODE_FILE, cfg);
-    }
-    if (targets.includes('pi')) {
-      const cfg = readJson(PI_MODELS_FILE, {});
-      cfg.$schema ||= 'https://pi.dev/schemas/models.schema.json';
-      cfg.providers ||= {};
-      cfg.providers[id] = {
-        baseUrl: p.baseUrl,
-        api: 'openai-completions',
-        apiKey: p.apiKey || id,
-        models: p.models.map((m) => ({ id: m, name: m, input: ['text'], contextWindow: ctxLen, maxTokens: outMax })),
-      };
-      writeJson(PI_MODELS_FILE, cfg);
-    }
-    res.json({ ok: true, applied: applied() });
+    const result = await applyCustomProvider(p, targets, { sync: req.body?.sync !== false });
+    res.json({
+      ok: true,
+      applied: result.applied,
+      synced: result.synced,
+      ...(result.syncError ? { syncError: result.syncError } : {}),
+      provider: { ...result.provider, apiKey: maskKey(result.provider.apiKey), hasKey: !!result.provider.apiKey },
+    });
   }));
 
   app.delete('/api/providers/:id', wrap(async (req, res) => {
@@ -653,8 +671,187 @@ function register(app, wrap) {
       const pi = readJson(PI_MODELS_FILE, {});
       if (pi.providers?.[id]) { delete pi.providers[id]; writeJson(PI_MODELS_FILE, pi); }
     } catch {}
+    try { syncPiCompaction(id, []); } catch {}
     res.json({ ok: true, applied: applied() });
   }));
+}
+
+function customProviders() {
+  return Array.isArray(settings().customProviders) ? settings().customProviders : [];
+}
+
+function parsePositiveCtx(val) {
+  const n = Number(val);
+  return Number.isInteger(n) && n >= 1024 && n <= 2097152 ? n : null;
+}
+
+function extractProviderModelMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || raw.name || '').trim();
+  if (!id || !MODEL_RE.test(id)) return null;
+  const candidates = [
+    raw.context_window,
+    raw.context_length,
+    raw.max_model_len,
+    raw.contextWindow,
+    raw.max_context_length,
+    raw.meta?.n_ctx,
+    raw.meta?.llamaswap?.context_window,
+    raw.meta?.llamaswap?.n_ctx,
+    raw.meta?.n_ctx_train,
+  ];
+  let contextWindow = null;
+  for (const c of candidates) {
+    const parsed = parsePositiveCtx(c);
+    if (parsed) { contextWindow = parsed; break; }
+  }
+  const modalities = Array.isArray(raw.architecture?.input_modalities) ? raw.architecture.input_modalities : [];
+  const vision = Boolean(raw.capabilities?.vision || modalities.includes('image'));
+  const reasoning = Boolean(raw.capabilities?.reasoning || raw.capabilities?.thinking);
+  const meta = {};
+  if (contextWindow) meta.contextWindow = contextWindow;
+  if (vision) meta.vision = true;
+  if (reasoning) meta.reasoning = true;
+  return { id, meta };
+}
+
+function parseProviderModelsPayload(body) {
+  const raw = Array.isArray(body?.data) ? body.data : (Array.isArray(body) ? body : []);
+  const ids = [];
+  const modelMeta = {};
+  for (const item of raw) {
+    const parsed = extractProviderModelMeta(item);
+    if (!parsed) continue;
+    ids.push(parsed.id);
+    if (Object.keys(parsed.meta).length) modelMeta[parsed.id] = parsed.meta;
+  }
+  return { models: [...new Set(ids)].sort(), modelMeta };
+}
+
+function sanitizeModelMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [mid, m] of Object.entries(raw)) {
+    if (!MODEL_RE.test(mid) || !m || typeof m !== 'object') continue;
+    const entry = {};
+    const ctx = parsePositiveCtx(m.contextWindow);
+    if (ctx) entry.contextWindow = ctx;
+    if (m.vision === true) entry.vision = true;
+    if (m.reasoning === true) entry.reasoning = true;
+    if (Object.keys(entry).length) out[mid] = entry;
+  }
+  return out;
+}
+
+async function fetchProviderModels(baseUrl, apiKey, timeoutMs = 15000) {
+  const r = await fetch(`${baseUrl}/models`, {
+    headers: { Accept: 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!r.ok) throw new Error(`Provider /models returned HTTP ${r.status}`);
+  return parseProviderModelsPayload(await r.json());
+}
+
+async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
+  let synced = false;
+  let syncError = '';
+  const savedMeta = sanitizeModelMeta(p.modelMeta);
+  const mergedMeta = { ...savedMeta };
+  if (opts.sync !== false) {
+    try {
+      const live = await fetchProviderModels(p.baseUrl, p.apiKey, opts.timeoutMs || 5000);
+      synced = true;
+      for (const m of p.models) {
+        if (live.modelMeta[m]) {
+          const prevCtx = mergedMeta[m]?.contextWindow;
+          mergedMeta[m] = { ...live.modelMeta[m] };
+          if (!mergedMeta[m].contextWindow && prevCtx) mergedMeta[m].contextWindow = prevCtx;
+        }
+      }
+    } catch (e) {
+      syncError = e.message;
+    }
+  }
+  const cleanMeta = {};
+  for (const m of p.models) {
+    if (mergedMeta[m] && Object.keys(mergedMeta[m]).length) cleanMeta[m] = mergedMeta[m];
+  }
+  const updatedProvider = {
+    ...p,
+    ...(Object.keys(cleanMeta).length ? { modelMeta: cleanMeta } : {}),
+  };
+  if (!Object.keys(cleanMeta).length) delete updatedProvider.modelMeta;
+  if (synced) {
+    const list = customProviders();
+    const next = list.map((x) => (x.id === p.id ? updatedProvider : x));
+    saveSettings({ customProviders: next });
+  }
+
+  const fallbackCtx = p.contextWindow || 32768;
+  const resolved = p.models.map((m) => {
+    const meta = cleanMeta[m] || {};
+    const ctxLen = meta.contextWindow || fallbackCtx;
+    return {
+      id: m,
+      contextWindow: ctxLen,
+      maxTokens: Math.min(8192, Math.floor(ctxLen / 2)),
+      vision: !!meta.vision,
+      reasoning: !!meta.reasoning,
+    };
+  });
+
+  if (targets.includes('opencode')) {
+    const cfg = readJson(OPENCODE_FILE, {});
+    cfg.$schema ||= 'https://opencode.ai/config.json';
+    cfg.provider ||= {};
+    cfg.provider[p.id] = {
+      npm: '@ai-sdk/openai-compatible',
+      name: p.name,
+      options: { baseURL: p.baseUrl, ...(p.apiKey ? { apiKey: p.apiKey } : {}) },
+      models: Object.fromEntries(resolved.map((m) => [m.id, {
+        name: m.id,
+        tool_call: true,
+        ...(m.reasoning ? { reasoning: true } : {}),
+        limit: { context: m.contextWindow, output: m.maxTokens },
+      }])),
+    };
+    writeJson(OPENCODE_FILE, cfg);
+  }
+  if (targets.includes('pi')) {
+    const cfg = readJson(PI_MODELS_FILE, {});
+    cfg.$schema ||= 'https://pi.dev/schemas/models.schema.json';
+    cfg.providers ||= {};
+    cfg.providers[p.id] = {
+      baseUrl: p.baseUrl,
+      api: 'openai-completions',
+      apiKey: p.apiKey || p.id,
+      models: resolved.map((m) => ({
+        id: m.id,
+        name: m.id,
+        ...(m.reasoning ? { reasoning: true } : {}),
+        input: m.vision ? ['text', 'image'] : ['text'],
+        contextWindow: m.contextWindow,
+        maxTokens: m.maxTokens,
+      })),
+    };
+    writeJson(PI_MODELS_FILE, cfg);
+    syncPiCompaction(p.id, resolved);
+  }
+  return { applied: applied(), synced, ...(syncError ? { syncError } : {}), provider: updatedProvider };
+}
+
+async function syncCustomProviderForModel(model, timeoutMs = 3000) {
+  const slash = String(model || '').indexOf('/');
+  if (slash <= 0 || String(model).startsWith('hf.co/')) return null;
+  const prov = model.slice(0, slash);
+  if (prov === PROVIDER_ID || !/^[a-z0-9_-]+$/.test(prov)) return null;
+  const p = customProviders().find((x) => x.id === prov);
+  if (!p) return null;
+  try {
+    return await applyCustomProvider(p, ['opencode', 'pi'], { sync: true, timeoutMs });
+  } catch {
+    return null;
+  }
 }
 
 module.exports = {
@@ -663,4 +860,6 @@ module.exports = {
   ollamaUrl, describeModel, opencodeProvider, piProvider,
   buildDshPatchYaml, buildCodexProviderToml, buildInteractiveCmd,
   parseNumCtx, parseCtx, parseSearch, parseTags, usage, effectiveCtx,
+  extractProviderModelMeta, parseProviderModelsPayload, piCompactionForContext,
+  applyCustomProvider, syncCustomProviderForModel,
 };

@@ -833,7 +833,7 @@
       <label>Base URL (ending with /v1) <input name="baseUrl" type="text" placeholder="http://192.168.1.50:1234/v1" autocomplete="off" required></label>
       <div class="row wrap">
         <label>API key (optional) <input name="apiKey" type="password" placeholder="sk-… or leave empty" autocomplete="off"></label>
-        <label>Context window <input name="contextWindow" type="text" inputmode="numeric" value="32768"></label>
+        <label>Fallback context window <input name="contextWindow" type="text" inputmode="numeric" value="32768" title="Used only for models whose /v1/models response omits context length"></label>
       </div>
       <div class="row">
         <button id="providerDiscover" type="button" class="tonal">Discover /models</button>

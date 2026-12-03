@@ -179,20 +179,28 @@ function wireFeatureEvents() {
     $('#providerDiscoverMsg').textContent = 'Querying /models…';
     const r = await api('POST', '/api/providers/discover', { id: f.id.value, baseUrl: f.baseUrl.value, apiKey: f.apiKey.value });
     f.models.value = (r.models || []).join('\n');
-    $('#providerDiscoverMsg').textContent = `Found ${r.models.length} model(s).`;
+    const meta = r.modelMeta || {};
+    f.dataset.modelMeta = JSON.stringify(meta);
+    const ctxs = Object.values(meta).map((m) => m.contextWindow).filter(Boolean).sort((a, b) => a - b);
+    const ctxNote = ctxs.length
+      ? ` — ${ctxs.length} with server context (${Math.round(ctxs[0] / 1024)}k${ctxs[ctxs.length - 1] !== ctxs[0] ? `–${Math.round(ctxs[ctxs.length - 1] / 1024)}k` : ''})`
+      : '';
+    $('#providerDiscoverMsg').textContent = `Found ${r.models.length} model(s)${ctxNote}.`;
   }));
   $('#providerForm')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const f = e.target;
     busy(f.querySelector('button[type=submit]'), async () => {
+      let modelMeta;
+      try { modelMeta = JSON.parse(f.dataset.modelMeta || '{}'); } catch { modelMeta = {}; }
       await api('POST', '/api/providers', {
         id: f.id.value, name: f.name.value, baseUrl: f.baseUrl.value,
-        apiKey: f.apiKey.value, contextWindow: Number(f.contextWindow.value) || 32768, models: f.models.value,
+        apiKey: f.apiKey.value, contextWindow: Number(f.contextWindow.value) || 32768, models: f.models.value, modelMeta,
       });
-      await api('POST', `/api/providers/${encodeURIComponent(f.id.value.trim().toLowerCase())}/apply`, { targets: ['opencode', 'pi'] });
+      await api('POST', `/api/providers/${encodeURIComponent(f.id.value.trim().toLowerCase())}/apply`, { targets: ['opencode', 'pi'], sync: true });
       $('#providerDlg').close();
       await loadCustomProviders();
-      showNoticeToast('Provider saved & applied', `${f.name.value} is ready in OpenCode and Pi.`);
+      showNoticeToast('Provider saved & applied', `${f.name.value} is synced and ready in OpenCode and Pi.`);
     });
   });
 
