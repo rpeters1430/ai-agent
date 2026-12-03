@@ -195,6 +195,7 @@ function wireFeatureEvents() {
         ['pi', 'tgtPi'], ['opencode', 'tgtOpencode'], ['claude', 'tgtClaude'],
         ['codex', 'tgtCodex'], ['qwen', 'tgtQwen'], ['cline', 'tgtCline'],
       ].filter(([, name]) => f[name]?.checked).map(([k]) => k);
+      const modelMeta = JSON.parse(f.dataset.modelMeta || '{}');
       await api('POST', '/api/providers', {
         id: f.id.value, name: f.name.value, baseUrl: f.baseUrl.value,
         apiKey: f.apiKey.value, contextWindow: Number(f.contextWindow.value) || 32768, models: f.models.value, modelMeta,

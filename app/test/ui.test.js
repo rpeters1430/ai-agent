@@ -87,6 +87,12 @@ test('UI: sign in, every pane, main dialogs, repo tools, Shell in a repo with a 
     await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
   };
 
+  // Wait for the modal to release pointer events before interacting with the sidebar.
+  const closeDialog = async (dialog, button) => {
+    await page.locator(button).click();
+    await page.locator(`${dialog}[open]`).waitFor({ state: 'detached' });
+  };
+
   await page.goto(base);
   await page.locator('#pw').fill('wrong');
   await page.locator('#pw').press('Enter');
@@ -112,23 +118,22 @@ test('UI: sign in, every pane, main dialogs, repo tools, Shell in a repo with a 
     await showPane(pane);
     await click(open);
     await page.locator(`${dlg}[open]`).waitFor();
-    await click(close);
-    await page.locator(`${dlg}[open]`).waitFor({ state: 'detached' });
+    await closeDialog(dlg, close);
   }
   await page.locator('#previewBtn').click();
   await page.locator('#previewDlg[open]').waitFor();
-  await page.locator('#previewClose').click();
+  await closeDialog('#previewDlg', '#previewClose');
 
   // System pane: API keys dialog lists the known keys.
   await showPane('system');
   await click('#openEnvBtn');
   await page.locator('#envDlg[open]').waitFor();
   await page.locator('#envDlg', { hasText: 'ANTHROPIC_API_KEY' }).waitFor();
-  await click('#envClose');
+  await closeDialog('#envDlg', '#envClose');
   // Snippets: the default snippets are listed.
   await click('#snippetsBtn');
   await page.locator('#snippetsDlg[open]', { hasText: 'Run tests & fix' }).waitFor();
-  await click('#snippetsClose');
+  await closeDialog('#snippetsDlg', '#snippetsClose');
 
   // Repo tools: diff viewer, file browser, Arena.
   fs.writeFileSync(path.join(TMP, 'workspace/demo/hello.txt'), 'hi\n');
@@ -137,13 +142,13 @@ test('UI: sign in, every pane, main dialogs, repo tools, Shell in a repo with a 
   await repoRow.locator('summary', { hasText: 'git & tools' }).click();
   await click(repoRow.getByRole('button', { name: 'diff & commit' }));
   await page.locator('#diffDlg[open]', { hasText: 'hello.txt' }).waitFor();
-  await click('#diffClose');
+  await closeDialog('#diffDlg', '#diffClose');
   await click(repoRow.getByRole('button', { name: 'files' }));
   await page.locator('#filesDlg[open]', { hasText: 'hello.txt' }).waitFor();
-  await click('#filesClose');
+  await closeDialog('#filesDlg', '#filesClose');
   await click(repoRow.getByRole('button', { name: '⚔ arena' }));
   await page.locator('#arenaDlg[open]').waitFor();
-  await click('#arenaCancel');
+  await closeDialog('#arenaDlg', '#arenaCancel');
 
   // Start a Shell in the repo and use its terminal.
   await showPane('workspace');
