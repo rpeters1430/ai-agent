@@ -80,6 +80,8 @@ function renderLabDetail() {
     h('div', { class: 'row wrap small muted' },
       h('span', { class: 'badge' }, `${r.secs ?? 0}s`),
       h('span', { class: 'badge' }, `${r.tools ?? 0} tool call${r.tools === 1 ? '' : 's'}`),
+      r.context && h('span', { class: 'badge' }, `${r.context.verification} · ${r.context.cliContext.toLocaleString()} ctx`),
+      r.totalInputTokens > 0 && h('span', { class: 'badge' }, `${r.totalInputTokens.toLocaleString()} input / ${r.totalOutputTokens.toLocaleString()} output tok total`),
       r.maxPromptTokens > 0 && h('span', { class: 'badge' }, `peak ${r.maxPromptTokens.toLocaleString()} prompt tok`),
       h('span', {}, `tested ${ago(r.at)}`)));
 

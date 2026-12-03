@@ -179,11 +179,13 @@ function wireFeatureEvents() {
     $('#providerDiscoverMsg').textContent = 'Querying /models…';
     const r = await api('POST', '/api/providers/discover', { id: f.id.value, baseUrl: f.baseUrl.value, apiKey: f.apiKey.value });
     f.models.value = (r.models || []).join('\n');
+    if (r.kind === 'llamacpp') f.kind.value = r.kind;
     const meta = r.modelMeta || {};
     f.dataset.modelMeta = JSON.stringify(meta);
+    f.dataset.metadataUrl = f.baseUrl.value;
     const ctxs = Object.values(meta).map((m) => m.contextWindow).filter(Boolean).sort((a, b) => a - b);
     const ctxNote = ctxs.length
-      ? ` — ${ctxs.length} with server context (${Math.round(ctxs[0] / 1024)}k${ctxs[ctxs.length - 1] !== ctxs[0] ? `–${Math.round(ctxs[ctxs.length - 1] / 1024)}k` : ''})`
+      ? ` — ${ctxs.length} with advertised context (${Math.round(ctxs[0] / 1024)}k${ctxs[ctxs.length - 1] !== ctxs[0] ? `–${Math.round(ctxs[ctxs.length - 1] / 1024)}k` : ''})`
       : '';
     $('#providerDiscoverMsg').textContent = `Found ${r.models.length} model(s)${ctxNote}.`;
   }));
@@ -195,10 +197,14 @@ function wireFeatureEvents() {
         ['pi', 'tgtPi'], ['opencode', 'tgtOpencode'], ['claude', 'tgtClaude'],
         ['codex', 'tgtCodex'], ['qwen', 'tgtQwen'], ['cline', 'tgtCline'],
       ].filter(([, name]) => f[name]?.checked).map(([k]) => k);
-      const modelMeta = JSON.parse(f.dataset.modelMeta || '{}');
+      const modelMeta = f.dataset.metadataUrl === f.baseUrl.value ? JSON.parse(f.dataset.modelMeta || '{}') : {};
+      const contextOverrides = Object.fromEntries(f.contextOverrides.value.split('\n').filter((line) => line.trim()).map((line) => {
+        const [model, contextWindow, maxOutputTokens, overheadTokens] = line.split(',').map((value) => value.trim());
+        return [model, { contextWindow, maxOutputTokens, overheadTokens }];
+      }));
       await api('POST', '/api/providers', {
         id: f.id.value, name: f.name.value, baseUrl: f.baseUrl.value,
-        apiKey: f.apiKey.value, contextWindow: Number(f.contextWindow.value) || 32768, models: f.models.value, modelMeta,
+        apiKey: f.apiKey.value, contextWindow: Number(f.contextWindow.value) || 32768, models: f.models.value, modelMeta, kind: f.kind.value, contextOverrides,
       });
       if (targets.length) {
         await api('POST', `/api/providers/${encodeURIComponent(f.id.value.trim().toLowerCase())}/apply`, { targets });

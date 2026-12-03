@@ -202,3 +202,34 @@ test('unknown routes and static UI', async () => {
   assert.equal(page.headers.get('x-frame-options'), 'DENY');
   assert.equal((await call('GET', '/vendor/xterm/lib/xterm.js', { cookie })).status, 200);
 });
+
+test('verified router window matches the Pi config and the recorded terminal launch', { skip: !hasTmux && 'tmux not installed' }, async (t) => {
+  const router = require('node:http').createServer((req, res) => {
+    if (req.url === '/props?model=LFM3-1.7&autoload=true') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ default_generation_settings: { n_ctx: 32768 } }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve) => router.listen(0, '127.0.0.1', resolve));
+  t.after(() => router.close());
+  const cookie = await login();
+  const save = await call('POST', '/api/providers', { cookie, body: {
+    id: 'context-test', kind: 'llamacpp', baseUrl: `http://127.0.0.1:${router.address().port}/v1`,
+    contextWindow: 8192, models: ['LFM3-1.7'],
+    contextOverrides: { 'LFM3-1.7': { maxOutputTokens: 4096, overheadTokens: 2048 } },
+  } });
+  assert.equal(save.status, 200, save.text);
+  const launch = await call('POST', '/api/sessions', { cookie, body: { agent: 'pi', model: 'context-test/LFM3-1.7' } });
+  assert.equal(launch.status, 200, launch.text);
+  t.after(() => call('DELETE', `/api/sessions/${launch.json.name}`, { cookie }));
+  const models = JSON.parse(fs.readFileSync(path.join(process.env.HOME, '.pi', 'agent', 'models.json')));
+  const model = models.providers['context-test'].models[0];
+  const listed = (await call('GET', '/api/sessions', { cookie })).json.sessions.find((session) => session.name === launch.json.name);
+  assert.deepEqual(listed.context, launch.json.context);
+  assert.equal(listed.context.serverWindow, 32768);
+  assert.equal(listed.context.cli.context, model.contextWindow);
+  assert.equal(listed.context.cli.output, model.maxTokens);
+  assert.equal(listed.context.cli.compactAt, 26624);
+});

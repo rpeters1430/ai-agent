@@ -125,7 +125,9 @@ function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
   const ep = typeof baseOrEp === 'string'
     ? { providerId: ollama.PROVIDER_ID, name: 'Ollama', baseUrl: `${baseOrEp}/v1`, ollamaBase: baseOrEp, apiKey: 'ollama', modelId: model, isCustom: false }
     : baseOrEp;
-  const env = { ...process.env, PWD: repo }; // OpenCode takes the project from $PWD, not the real cwd
+  const launch = ollama.contextLaunchSettings(agent, ep, path.join(tmp, agent));
+  const env = { ...process.env, ...launch.env, PWD: repo }; // OpenCode takes the project from $PWD, not the real cwd
+  const context = ep.context || { cliContext: ep.contextWindow || 32768, maxOutputTokens: 8192 };
   if (agent === 'opencode') {
     // Merged over user config, so the model doesn't need to be applied first.
     const f = path.join(tmp, 'opencode.json');
@@ -134,7 +136,7 @@ function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
           npm: '@ai-sdk/openai-compatible',
           name: ep.name,
           options: { baseURL: ep.baseUrl, ...(ep.apiKey ? { apiKey: ep.apiKey } : {}) },
-          models: { [ep.modelId]: { name: ep.modelId, tool_call: true, limit: { context: ep.contextWindow || 32768, output: 8192 } } },
+          models: { [ep.modelId]: ollama.customModelConfig('opencode', ep.modelId, context, ep) },
         }
       : ollama.opencodeProvider(ep.ollamaBase, [mInfo]);
     fs.writeFileSync(f, JSON.stringify({ $schema: 'https://opencode.ai/config.json', provider: { [ep.providerId]: provObj } }));
@@ -145,10 +147,16 @@ function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
     const d = path.join(tmp, 'pi');
     fs.mkdirSync(d, { recursive: true });
     const provObj = ep.isCustom
-      ? { baseUrl: ep.baseUrl, api: 'openai-completions', apiKey: ep.apiKey, models: [{ id: ep.modelId, name: ep.modelId, input: ['text'], contextWindow: ep.contextWindow || 32768, maxTokens: 8192 }] }
+      ? { baseUrl: ep.baseUrl, api: 'openai-completions', apiKey: ep.apiKey, models: [ollama.customModelConfig('pi', ep.modelId, context, ep)] }
       : ollama.piProvider(ep.ollamaBase, [mInfo]);
     fs.writeFileSync(path.join(d, 'models.json'), JSON.stringify({ providers: { [ep.providerId]: provObj } }));
-    fs.writeFileSync(path.join(d, 'settings.json'), JSON.stringify({ defaultProvider: ep.providerId, defaultModel: ep.modelId }));
+    const compaction = ep.context ? ollama.piCompactionSettings(context)
+      : ollama.piCompactionForContext(provObj.models[0].contextWindow);
+    fs.writeFileSync(path.join(d, 'settings.json'), JSON.stringify({ defaultProvider: ep.providerId, defaultModel: ep.modelId,
+      ...(compaction ? { compaction: { modelOverrides: {
+        [`${ep.providerId}/${ep.modelId}`]: compaction,
+      } } } : {}),
+    }));
     env.PI_CODING_AGENT_DIR = d;
     return { env, cmd: ['pi', '--provider', ep.providerId, '--model', ep.modelId, '--mode', 'json', '-p', task] };
   }
@@ -177,7 +185,7 @@ function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
     ].join('\n');
     fs.writeFileSync(path.join(d, 'config.toml'), toml);
     env.CODEX_HOME = d;
-    return { env, cmd: ['codex', 'exec', '-C', repo, '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check', '--json', '-m', ep.modelId, task] };
+    return { env, cmd: ['codex', 'exec', '-C', repo, '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check', ...launch.args, '--json', '-m', ep.modelId, task] };
   }
   if (agent === 'qwen') {
     env.QWEN_CODE_SUPPRESS_YOLO_WARNING = '1';
@@ -187,6 +195,7 @@ function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
     };
   }
   if (agent === 'cline') {
+    if (ep.context) return { env, cmd: ['cline', '-y', '--json', ...launch.args, '-m', ep.modelId, task] };
     const d = path.join(tmp, 'cline');
     const settingsDir = path.join(d, 'data', 'settings');
     fs.mkdirSync(settingsDir, { recursive: true });
@@ -205,7 +214,7 @@ function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
 }
 
 async function runOne(model, agent, mode = 'coding') {
-  const ep = ollama.resolveModelEndpoint(model);
+  const ep = await ollama.prepareModelEndpoint(model, agent, { configure: false });
   if (!ep) throw new Error('No Ollama URL or matching custom provider configured');
   const mInfo = ep.isCustom
     ? { name: ep.modelId }
@@ -253,7 +262,10 @@ async function runOne(model, agent, mode = 'coding') {
       mode,
       secs: sum.secs,
       tools: sum.tools,
+      context: ep.context || null,
       maxPromptTokens: sum.maxPromptTokens || 0,
+      totalInputTokens: sum.totalInputTokens || 0,
+      totalOutputTokens: sum.totalOutputTokens || 0,
       calls: (sum.calls || []).slice(0, 30),
       errors: (sum.errors || []).slice(0, 10),
       loop: sum.loop || null,

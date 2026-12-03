@@ -9,6 +9,7 @@ const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
 const { AGENTS, LOGINS } = require('./agents');
 const ollama = require('./ollama');
+const { cliContextSettings } = require('./context');
 const automations = require('./automations');
 const tools = require('./tools');
 const notify = require('./notify');
@@ -255,11 +256,15 @@ async function githubToken() {
 
 const tmuxName = (s) => s.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 60);
 async function tmuxSessions() {
-  const r = await run('tmux', tmuxfmt.listArgs(['session_name', 'session_created', 'session_attached', 'window_activity', '@agent', '@repo', '@label', '@wt']));
+  const r = await run('tmux', tmuxfmt.listArgs(['session_name', 'session_created', 'session_attached', 'window_activity', '@agent', '@repo', '@label', '@wt', '@hub_context']));
   if (!r.ok) return [];
   return r.stdout.trim().split('\n').filter(Boolean).map((l) => {
-    const [name, created, attached, activity, agent, repo, label, wt] = tmuxfmt.parseLine(l);
-    return { name, created: Number(created) * 1000, attached: Number(attached), activity: Number(activity) * 1000, agent, repo, label, wt: wt || '' };
+    const [name, created, attached, activity, agent, repo, label, wt, rawContext] = tmuxfmt.parseLine(l);
+    let context;
+    if (rawContext) {
+      try { context = JSON.parse(rawContext); } catch { /* Older or externally created session. */ }
+    }
+    return { name, created: Number(created) * 1000, attached: Number(attached), activity: Number(activity) * 1000, agent, repo, label, wt: wt || '', context };
   });
 }
 
@@ -565,7 +570,7 @@ app.get('/api/sessions', wrap(async (req, res) => res.json({ sessions: await tmu
 app.post('/api/sessions', wrap(async (req, res) => {
   const { kind = 'agent', agent, repo, yolo, model } = req.body || {};
   const wt = req.body?.wt ? String(req.body.wt) : '';
-  let cmd, cwd, label, agentKey;
+  let cmd, cwd, label, agentKey, context;
   if (kind === 'login') {
     const l = LOGINS[agent]; if (!l) throw new Error('unknown login');
     cmd = l.cmd; cwd = process.env.HOME; label = l.label; agentKey = `login-${agent}`;
@@ -579,10 +584,16 @@ app.post('/api/sessions', wrap(async (req, res) => {
     // Local Ollama or custom OpenAI-compatible provider model (validated: no quotes/spaces)
     if (model && ollama.OLLAMA_CLI_KEYS.includes(agent)) {
       if (!ollama.MODEL_RE.test(model)) throw new Error('invalid model');
-      if (agent === 'pi' || agent === 'opencode') {
-        await ollama.syncCustomProviderForModel(model);
+      const endpoint = await ollama.prepareModelEndpoint(model, agent);
+      cmd = ollama.buildInteractiveCmd(agent, model, { yolo, endpoint });
+      if (endpoint?.context) {
+        context = {
+          serverWindow: endpoint.context.effectiveContext,
+          verification: endpoint.context.verification,
+          checkedAt: endpoint.context.checkedAt,
+          cli: cliContextSettings(endpoint.context)[agent],
+        };
       }
-      cmd = ollama.buildInteractiveCmd(agent, model, { yolo });
       label += ` · ${model}`;
     }
   }
@@ -599,7 +610,8 @@ app.post('/api/sessions', wrap(async (req, res) => {
   await run('tmux', ['set-option', '-t', name, '@repo', repo || '']);
   await run('tmux', ['set-option', '-t', name, '@label', label]);
   await run('tmux', ['set-option', '-t', name, '@wt', wt]);
-  res.json({ ok: true, name });
+  if (context) await run('tmux', ['set-option', '-t', name, '@hub_context', JSON.stringify(context)]);
+  res.json({ ok: true, name, context });
 }));
 
 app.delete('/api/sessions/:name', wrap(async (req, res) => {

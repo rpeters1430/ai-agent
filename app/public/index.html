@@ -835,12 +835,17 @@
         <label>API key (optional) <input name="apiKey" type="password" placeholder="sk-… or leave empty" autocomplete="off"></label>
         <label>Fallback context window <input name="contextWindow" type="text" inputmode="numeric" value="32768" title="Used only for models whose /v1/models response omits context length"></label>
       </div>
+      <label>Server type
+        <select name="kind"><option value="openai">OpenAI-compatible</option><option value="llamacpp">llama.cpp</option></select>
+      </label>
       <div class="row">
         <button id="providerDiscover" type="button" class="tonal">Discover /models</button>
         <span id="providerDiscoverMsg" class="small muted"></span>
       </div>
       <label>Model IDs (one per line or comma-separated)
         <textarea name="models" rows="4" placeholder="qwen3-coder-30b&#10;gpt-oss-20b"></textarea></label>
+      <label>Per-model limits, one per line (model ID, context tokens, output tokens, overhead tokens)
+        <textarea name="contextOverrides" rows="2" placeholder="LFM3-1.7, , 4096, 2048"></textarea></label>
       <div class="small muted">Apply to CLIs:</div>
       <div class="row wrap">
         <label class="chip-check"><input type="checkbox" name="tgtPi" checked><span>Pi</span></label>
