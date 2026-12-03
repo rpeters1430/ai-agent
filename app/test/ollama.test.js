@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const {
   MODEL_RE, parseNumCtx, parseCtx, parseSearch, parseTags, usage, opencodeProvider, piProvider,
   OLLAMA_CLI_KEYS, CODEX_PROVIDER_ID, buildCodexProviderToml, buildInteractiveCmd,
+  parseProviderModelsPayload, piCompactionForContext,
 } = require('../ollama');
 
 test('MODEL_RE accepts valid tags and rejects shell metacharacters', () => {
