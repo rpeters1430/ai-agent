@@ -211,7 +211,13 @@ async function loadSessions() {
           e.stopPropagation();
           if (!(await m3Confirm('Kill session', `Stop "${s.label || s.name}"? The running agent will be terminated.`, { okLabel: 'Kill session', danger: true }))) return;
           await api('DELETE', `/api/sessions/${encodeURIComponent(s.name)}`); closeTab(s.name); loadSessions();
-        } }, '✕'))));
+        } }, '✕')),
+      s.context?.cli && h('div', { class: 'meta' }, [
+        s.context.serverWindow && `Server ${s.context.serverWindow.toLocaleString()}`,
+        s.context.cli.context && `CLI window ${s.context.cli.context.toLocaleString()}`,
+        s.context.cli.input && `input cap ${s.context.cli.input.toLocaleString()}`,
+        s.context.cli.output && `output cap ${s.context.cli.output.toLocaleString()}`,
+      ].filter(Boolean).join(' · '))));
   }
   const liveKey = sessions.map((s) => `${s.repo}/${s.wt}`).sort().join('|');
   if (liveKey !== lastLiveKey) { lastLiveKey = liveKey; renderLocal(); }

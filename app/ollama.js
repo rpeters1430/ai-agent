@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { notFound } = require('./errors');
+const { resolveContext, verifyContext, tokenCount, cliContextSettings } = require('./context');
 
 const HOME = process.env.HOME || '/home/dev';
 const HUB_DIR = path.join(HOME, '.agent-hub');
@@ -232,7 +233,7 @@ function syncPiCompaction(providerId, modelsWithCtx) {
     if (!k.startsWith(prefix)) nextOverrides[k] = v;
   }
   for (const m of modelsWithCtx || []) {
-    const ov = piCompactionForContext(m.contextWindow);
+    const ov = m.context ? piCompactionSettings(m.context) : piCompactionForContext(m.contextWindow);
     if (ov) nextOverrides[`${providerId}/${m.id}`] = ov;
   }
   if (JSON.stringify(prevOverrides) === JSON.stringify(nextOverrides)) return;
@@ -303,13 +304,18 @@ function resolveModelEndpoint(model) {
     const list = Array.isArray(settings().customProviders) ? settings().customProviders : [];
     const p = list.find((x) => x.id === prov);
     if (!p) return null;
+    const context = contextFor(p, mid);
     return {
       providerId: p.id,
       name: p.name || p.id,
       baseUrl: String(p.baseUrl || '').replace(/\/+$/, ''),
       apiKey: p.apiKey || p.id,
       modelId: mid,
-      contextWindow: p.contextWindow || 32768,
+      contextWindow: context.cliContext,
+      context,
+      kind: p.kind,
+      vision: !!p.modelMeta?.[mid]?.vision,
+      reasoning: !!p.modelMeta?.[mid]?.reasoning,
       isCustom: true,
     };
   }
@@ -337,13 +343,13 @@ function buildInteractiveCmd(agent, model, opts = {}) {
   if (agent === 'opencode') return `opencode -m ${shQuote(`${prov}/${mid}`)}`;
   if (agent === 'pi') return `pi --provider ${shQuote(prov)} --model ${shQuote(mid)}`;
 
-  const ep = resolveModelEndpoint(model);
+  const ep = opts.endpoint || resolveModelEndpoint(model);
   if (!ep) throw new Error('Set the Ollama URL or add an OpenAI-compatible server in the Models tab first');
 
   if (agent === 'claude') {
     const anthropicBase = ep.ollamaBase || ep.baseUrl.replace(/\/v1\/?$/, '');
     const flag = yolo ? ' --dangerously-skip-permissions' : '';
-    return `ANTHROPIC_BASE_URL=${shQuote(anthropicBase)} ANTHROPIC_AUTH_TOKEN=${shQuote(ep.apiKey)} ANTHROPIC_API_KEY=${shQuote(ep.apiKey)} claude${flag} --model ${shQuote(ep.modelId)}`;
+    return `${shellEnv(contextLaunchSettings('claude', ep).env)}ANTHROPIC_BASE_URL=${shQuote(anthropicBase)} ANTHROPIC_AUTH_TOKEN=${shQuote(ep.apiKey)} ANTHROPIC_API_KEY=${shQuote(ep.apiKey)} claude${flag} --model ${shQuote(ep.modelId)}`;
   }
   if (agent === 'codex') {
     const flag = yolo ? ' --dangerously-bypass-approvals-and-sandbox' : '';
@@ -352,18 +358,70 @@ function buildInteractiveCmd(agent, model, opts = {}) {
     const provCfg = ep.isCustom
       ? `model_providers.${provId}={name=${JSON.stringify(ep.name)},base_url=${JSON.stringify(ep.baseUrl)},wire_api="responses",env_key="AGENT_HUB_PROVIDER_KEY"}`
       : `model_providers.${provId}={name="Ollama",base_url=${JSON.stringify(ep.baseUrl)},wire_api="responses"}`;
-    return `${envPrefix}codex${flag} -c ${shQuote(`model_provider="${provId}"`)} -c ${shQuote(provCfg)} -m ${shQuote(ep.modelId)}`;
+    return `${envPrefix}codex${flag} -c ${shQuote(`model_provider="${provId}"`)} -c ${shQuote(provCfg)} ${contextLaunchSettings('codex', ep).args.map(shQuote).join(' ')} -m ${shQuote(ep.modelId)}`;
   }
   if (agent === 'qwen') {
     const flag = yolo ? ' -y' : '';
-    return `qwen${flag} --auth-type openai --openai-base-url ${shQuote(ep.baseUrl)} --openai-api-key ${shQuote(ep.apiKey)} -m ${shQuote(ep.modelId)}`;
+    return `${shellEnv(contextLaunchSettings('qwen', ep).env)}qwen${flag} --auth-type openai --openai-base-url ${shQuote(ep.baseUrl)} --openai-api-key ${shQuote(ep.apiKey)} -m ${shQuote(ep.modelId)}`;
   }
   if (agent === 'cline') {
     const flag = yolo ? ' -y' : '';
+    if (ep.context) {
+      const { env, args } = contextLaunchSettings('cline', ep);
+      return `${shellEnv(env)}cline${flag} ${args.map(shQuote).join(' ')} -m ${shQuote(ep.modelId)}`;
+    }
     const cfgDir = path.join(HUB_DIR, `cline-session-${process.pid}-${Date.now()}`);
     return `CLINE_DIR=${shQuote(cfgDir)} cline auth -p openai -b ${shQuote(ep.baseUrl)} -k ${shQuote(ep.apiKey)} -m ${shQuote(ep.modelId)} >/dev/null 2>&1; CLINE_DIR=${shQuote(cfgDir)} cline${flag} -m ${shQuote(ep.modelId)}`;
   }
   throw new Error(`${agent} does not support local/custom models`);
+}
+
+function shellEnv(env) {
+  return Object.entries(env).map(([key, value]) => `${key}=${shQuote(value)} `).join('');
+}
+
+function contextLaunchSettings(agent, endpoint, dir) {
+  const env = {};
+  const args = [];
+  const ctx = endpoint?.context;
+  if (!ctx) return { env, args };
+  const limits = cliContextSettings(ctx)[agent];
+  if (agent === 'claude') {
+    env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(limits.context);
+    env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(limits.output);
+    env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(limits.compactPercent);
+  } else if (agent === 'codex') {
+    args.push('-c', `model_context_window=${limits.context}`, '-c', `model_auto_compact_token_limit=${limits.compactAt}`);
+  } else if (agent === 'qwen' || agent === 'cline') {
+    if (!dir) {
+      fs.mkdirSync(HUB_DIR, { recursive: true, mode: 0o700 });
+      dir = fs.mkdtempSync(path.join(HUB_DIR, `${agent}-context-`));
+    }
+    if (agent === 'qwen') {
+      env.QWEN_HOME = dir;
+      env.AGENT_HUB_PROVIDER_KEY = endpoint.apiKey;
+      writeJson(path.join(dir, 'settings.json'), {
+        context: { autoCompactThreshold: limits.compactFraction },
+        modelProviders: { openai: [{
+          id: endpoint.modelId, baseUrl: endpoint.baseUrl, envKey: 'AGENT_HUB_PROVIDER_KEY',
+          generationConfig: { contextWindowSize: limits.context, samplingParams: { max_tokens: limits.output } },
+        }] },
+      }, 0o600);
+    } else {
+      env.CLINE_DIR = dir;
+      args.push('--provider', 'openai-compatible');
+      writeJson(path.join(dir, 'data', 'settings', 'providers.json'), {
+        providers: { 'openai-compatible': {
+          settings: {
+            provider: 'openai-compatible', baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey,
+            model: endpoint.modelId, contextWindow: limits.input, maxTokens: limits.output,
+          },
+          tokenSource: 'manual',
+        } },
+      }, 0o600);
+    }
+  }
+  return { env, args };
 }
 
 // ---------------------------------------------------------------- pulls ----
@@ -597,7 +655,7 @@ function register(app, wrap) {
   const maskKey = (k) => (!k ? '' : k.length <= 8 ? '••••' : `${k.slice(0, 4)}••••${k.slice(-4)}`);
 
   app.get('/api/providers', wrap(async (req, res) => {
-    const list = customProviders().map((p) => ({ ...p, apiKey: maskKey(p.apiKey), hasKey: !!p.apiKey }));
+    const list = customProviders().map((p) => ({ ...p, apiKey: maskKey(p.apiKey), hasKey: !!p.apiKey, contexts: Object.fromEntries(p.models.map((m) => [m, contextFor(p, m)])) }));
     res.json({ providers: list, applied: applied() });
   }));
 
@@ -609,8 +667,8 @@ function register(app, wrap) {
     if (!apiKey || apiKey.includes('••••')) {
       apiKey = customProviders().find((p) => p.id === id)?.apiKey || '';
     }
-    const { models, modelMeta } = await fetchProviderModels(baseUrl, apiKey);
-    res.json({ ok: true, models, modelMeta });
+    const { models, modelMeta, kind } = await fetchProviderModels(baseUrl, apiKey);
+    res.json({ ok: true, models, modelMeta, kind });
   }));
 
   app.post('/api/providers', wrap(async (req, res) => {
@@ -629,15 +687,25 @@ function register(app, wrap) {
       .map((s) => String(s).trim()).filter(Boolean);
     if (models.some((m) => !MODEL_RE.test(m))) throw new Error('One or more model IDs contain invalid characters');
     const uniqueModels = [...new Set(models)];
-    const prevMeta = sanitizeModelMeta(prev?.modelMeta);
+    const prevMeta = sanitizeModelMeta(prev?.baseUrl === baseUrl ? prev.modelMeta : null);
     const incomingMeta = b.modelMeta !== undefined ? sanitizeModelMeta(b.modelMeta) : {};
-    const mergedMeta = {};
+    const mergedMeta = Object.create(null);
     for (const m of uniqueModels) {
       const merged = { ...(prevMeta[m] || {}), ...(incomingMeta[m] || {}) };
       if (Object.keys(merged).length) mergedMeta[m] = merged;
     }
     const entry = {
       id, name, baseUrl, apiKey, contextWindow: ctxLen, models: uniqueModels,
+      kind: b.kind === 'llamacpp' || (b.kind === undefined && prev?.kind === 'llamacpp') ? 'llamacpp' : 'openai',
+      contextOverrides: Object.fromEntries(uniqueModels.flatMap((model) => {
+        const raw = b.contextOverrides ?? prev?.contextOverrides ?? {};
+        const value = Object.hasOwn(raw, model) ? raw[model] : null;
+        const contextWindow = parsePositiveCtx(value?.contextWindow);
+        const maxOutputTokens = tokenCount(value?.maxOutputTokens);
+        const overheadTokens = tokenCount(value?.overheadTokens);
+        return contextWindow || maxOutputTokens || overheadTokens
+          ? [[model, { contextWindow, maxOutputTokens, overheadTokens }]] : [];
+      })),
       ...(Object.keys(mergedMeta).length ? { modelMeta: mergedMeta } : {}),
     };
     const next = list.filter((p) => p.id !== id).concat(entry);
@@ -653,33 +721,7 @@ function register(app, wrap) {
       .filter((t) => OLLAMA_CLI_KEYS.includes(t));
     if (!targets.length) throw new Error('Pick at least one CLI target');
     if (!p.models.length) throw new Error('Add at least one model ID to this provider first');
-    const ctxLen = p.contextWindow || 32768;
-    const outMax = Math.min(8192, Math.floor(ctxLen / 2));
-
-    if (targets.includes('opencode')) {
-      const cfg = readJson(OPENCODE_FILE, {});
-      cfg.$schema ||= 'https://opencode.ai/config.json';
-      cfg.provider ||= {};
-      cfg.provider[id] = {
-        npm: '@ai-sdk/openai-compatible',
-        name: p.name,
-        options: { baseURL: p.baseUrl, ...(p.apiKey ? { apiKey: p.apiKey } : {}) },
-        models: Object.fromEntries(p.models.map((m) => [m, { name: m, tool_call: true, limit: { context: ctxLen, output: outMax } }])),
-      };
-      writeJson(OPENCODE_FILE, cfg);
-    }
-    if (targets.includes('pi')) {
-      const cfg = readJson(PI_MODELS_FILE, {});
-      cfg.$schema ||= 'https://pi.dev/schemas/models.schema.json';
-      cfg.providers ||= {};
-      cfg.providers[id] = {
-        baseUrl: p.baseUrl,
-        api: 'openai-completions',
-        apiKey: p.apiKey || id,
-        models: p.models.map((m) => ({ id: m, name: m, input: ['text'], contextWindow: ctxLen, maxTokens: outMax })),
-      };
-      writeJson(PI_MODELS_FILE, cfg);
-    }
+    const result = await applyCustomProvider(p, targets);
     const scopedTargets = ['claude', 'codex', 'qwen', 'cline'].filter((t) => targets.includes(t));
     if (scopedTargets.length) {
       const s = settings();
@@ -690,7 +732,16 @@ function register(app, wrap) {
       }
       saveSettings({ customCliModels });
     }
-    res.json({ ok: true, applied: applied() });
+    res.json({ ok: true, applied: applied(), synced: result.synced, syncError: result.syncError });
+  }));
+
+  app.post('/api/providers/:id/context', wrap(async (req, res) => {
+    const p = customProviders().find((item) => item.id === req.params.id);
+    const model = req.body?.model;
+    if (!p?.models.includes(model)) throw notFound('model not found');
+    await prepareModelEndpoint(`${p.id}/${model}`, null, { configure: false, strict: false });
+    const context = contextFor(customProviders().find((provider) => provider.id === p.id) || p, model);
+    res.json({ context, launchSettings: cliContextSettings(context), configured: configuredContext(p.id, model) });
   }));
 
   app.delete('/api/providers/:id', wrap(async (req, res) => {
@@ -727,7 +778,8 @@ function extractProviderModelMeta(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const id = String(raw.id || raw.name || '').trim();
   if (!id || !MODEL_RE.test(id)) return null;
-  const candidates = [
+  const llama = raw.owned_by === 'llamacpp';
+  const candidates = llama ? [raw.meta?.n_ctx] : [
     raw.context_window,
     raw.context_length,
     raw.max_model_len,
@@ -736,7 +788,6 @@ function extractProviderModelMeta(raw) {
     raw.meta?.n_ctx,
     raw.meta?.llamaswap?.context_window,
     raw.meta?.llamaswap?.n_ctx,
-    raw.meta?.n_ctx_train,
   ];
   let contextWindow = null;
   for (const c of candidates) {
@@ -748,6 +799,8 @@ function extractProviderModelMeta(raw) {
   const reasoning = Boolean(raw.capabilities?.reasoning || raw.capabilities?.thinking);
   const meta = {};
   if (contextWindow) meta.contextWindow = contextWindow;
+  const trainingContext = parsePositiveCtx(raw.meta?.n_ctx_train ?? (llama ? raw.context_length : null));
+  if (trainingContext) meta.trainingContext = trainingContext;
   if (vision) meta.vision = true;
   if (reasoning) meta.reasoning = true;
   return { id, meta };
@@ -756,24 +809,28 @@ function extractProviderModelMeta(raw) {
 function parseProviderModelsPayload(body) {
   const raw = Array.isArray(body?.data) ? body.data : (Array.isArray(body) ? body : []);
   const ids = [];
-  const modelMeta = {};
+  const modelMeta = Object.create(null);
   for (const item of raw) {
     const parsed = extractProviderModelMeta(item);
     if (!parsed) continue;
     ids.push(parsed.id);
     if (Object.keys(parsed.meta).length) modelMeta[parsed.id] = parsed.meta;
   }
-  return { models: [...new Set(ids)].sort(), modelMeta };
+  const result = { models: [...new Set(ids)].sort(), modelMeta };
+  if (raw.some((item) => item?.owned_by === 'llamacpp')) result.kind = 'llamacpp';
+  return result;
 }
 
 function sanitizeModelMeta(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out = {};
+  const out = Object.create(null);
   for (const [mid, m] of Object.entries(raw)) {
     if (!MODEL_RE.test(mid) || !m || typeof m !== 'object') continue;
     const entry = {};
     const ctx = parsePositiveCtx(m.contextWindow);
     if (ctx) entry.contextWindow = ctx;
+    const training = parsePositiveCtx(m.trainingContext);
+    if (training) entry.trainingContext = training;
     if (m.vision === true) entry.vision = true;
     if (m.reasoning === true) entry.reasoning = true;
     if (Object.keys(entry).length) out[mid] = entry;
@@ -790,53 +847,63 @@ async function fetchProviderModels(baseUrl, apiKey, timeoutMs = 15000) {
   return parseProviderModelsPayload(await r.json());
 }
 
+function customModelConfig(agent, model, context, { vision, reasoning } = {}) {
+  const shared = { name: model, ...(reasoning ? { reasoning: true } : {}) };
+  const limits = cliContextSettings(context)[agent];
+  if (agent === 'pi') {
+    return {
+      id: model, ...shared, input: vision ? ['text', 'image'] : ['text'],
+      contextWindow: limits.context, maxTokens: limits.output,
+    };
+  }
+  return { ...shared, tool_call: true, limit: {
+    context: limits.context, output: limits.output,
+    ...(limits.input ? { input: limits.input } : {}),
+  } };
+}
+
 async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
   let synced = false;
   let syncError = '';
   const savedMeta = sanitizeModelMeta(p.modelMeta);
   const mergedMeta = { ...savedMeta };
+  let kind = p.kind;
   if (opts.sync !== false) {
     try {
       const live = await fetchProviderModels(p.baseUrl, p.apiKey, opts.timeoutMs || 5000);
       synced = true;
+      kind ||= live.kind;
       for (const m of p.models) {
         if (live.modelMeta[m]) {
-          const prevCtx = mergedMeta[m]?.contextWindow;
-          mergedMeta[m] = { ...live.modelMeta[m] };
-          if (!mergedMeta[m].contextWindow && prevCtx) mergedMeta[m].contextWindow = prevCtx;
+          mergedMeta[m] = live.modelMeta[m];
+        } else if (live.models.includes(m)) {
+          delete mergedMeta[m];
         }
       }
     } catch (e) {
       syncError = e.message;
     }
   }
-  const cleanMeta = {};
+  const cleanMeta = Object.create(null);
   for (const m of p.models) {
     if (mergedMeta[m] && Object.keys(mergedMeta[m]).length) cleanMeta[m] = mergedMeta[m];
   }
   const updatedProvider = {
     ...p,
+    ...(kind ? { kind } : {}),
     ...(Object.keys(cleanMeta).length ? { modelMeta: cleanMeta } : {}),
   };
   if (!Object.keys(cleanMeta).length) delete updatedProvider.modelMeta;
   if (synced) {
     const list = customProviders();
-    const next = list.map((x) => (x.id === p.id ? updatedProvider : x));
+    const next = list.map((x) => (x.id === p.id && x.baseUrl === p.baseUrl && x.apiKey === p.apiKey
+      ? { ...x, ...(kind ? { kind } : {}), modelMeta: cleanMeta } : x));
     saveSettings({ customProviders: next });
   }
 
-  const fallbackCtx = p.contextWindow || 32768;
-  const resolved = p.models.map((m) => {
-    const meta = cleanMeta[m] || {};
-    const ctxLen = meta.contextWindow || fallbackCtx;
-    return {
-      id: m,
-      contextWindow: ctxLen,
-      maxTokens: Math.min(8192, Math.floor(ctxLen / 2)),
-      vision: !!meta.vision,
-      reasoning: !!meta.reasoning,
-    };
-  });
+  const resolved = p.models.map((id) => ({
+    id, meta: cleanMeta[id], context: contextFor(updatedProvider, id),
+  }));
 
   if (targets.includes('opencode')) {
     const cfg = readJson(OPENCODE_FILE, {});
@@ -846,12 +913,7 @@ async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
       npm: '@ai-sdk/openai-compatible',
       name: p.name,
       options: { baseURL: p.baseUrl, ...(p.apiKey ? { apiKey: p.apiKey } : {}) },
-      models: Object.fromEntries(resolved.map((m) => [m.id, {
-        name: m.id,
-        tool_call: true,
-        ...(m.reasoning ? { reasoning: true } : {}),
-        limit: { context: m.contextWindow, output: m.maxTokens },
-      }])),
+      models: Object.fromEntries(resolved.map(({ id, context, meta }) => [id, customModelConfig('opencode', id, context, meta)])),
     };
     writeJson(OPENCODE_FILE, cfg);
   }
@@ -863,14 +925,7 @@ async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
       baseUrl: p.baseUrl,
       api: 'openai-completions',
       apiKey: p.apiKey || p.id,
-      models: resolved.map((m) => ({
-        id: m.id,
-        name: m.id,
-        ...(m.reasoning ? { reasoning: true } : {}),
-        input: m.vision ? ['text', 'image'] : ['text'],
-        contextWindow: m.contextWindow,
-        maxTokens: m.maxTokens,
-      })),
+      models: resolved.map(({ id, context, meta }) => customModelConfig('pi', id, context, meta)),
     };
     writeJson(PI_MODELS_FILE, cfg);
     syncPiCompaction(p.id, resolved);
@@ -878,18 +933,66 @@ async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
   return { applied: applied(), synced, ...(syncError ? { syncError } : {}), provider: updatedProvider };
 }
 
-async function syncCustomProviderForModel(model, timeoutMs = 3000) {
-  const slash = String(model || '').indexOf('/');
-  if (slash <= 0 || String(model).startsWith('hf.co/')) return null;
-  const prov = model.slice(0, slash);
-  if (prov === PROVIDER_ID || !/^[a-z0-9_-]+$/.test(prov)) return null;
-  const p = customProviders().find((x) => x.id === prov);
-  if (!p) return null;
-  try {
-    return await applyCustomProvider(p, ['opencode', 'pi'], { sync: true, timeoutMs });
-  } catch {
-    return null;
+const observations = new Map();
+const verifying = new Map();
+const observationKey = (p, model) => JSON.stringify([p.id, p.baseUrl, p.apiKey || '', model]);
+
+function configuredContext(provider, model) {
+  const pi = readJson(PI_MODELS_FILE, {}).providers?.[provider]?.models?.find((entry) => entry.id === model);
+  const oc = readJson(OPENCODE_FILE, {}).provider?.[provider]?.models?.[model]?.limit;
+  return {
+    pi: pi ? { context: pi.contextWindow, output: pi.maxTokens } : null,
+    opencode: oc || null,
+  };
+}
+
+function contextFor(p, model) {
+  return resolveContext(p, model, observations.get(observationKey(p, model)));
+}
+
+async function prepareModelEndpoint(model, agent, { configure = true, strict = true } = {}) {
+  const initial = resolveModelEndpoint(model);
+  if (!initial?.isCustom) return initial;
+  let provider = customProviders().find((p) => p.id === initial.providerId);
+  if (!provider) return null;
+  if (provider.kind !== 'llamacpp') {
+    await applyCustomProvider(provider, [], { timeoutMs: 3000 });
+    provider = customProviders().find((p) => p.id === initial.providerId);
+    if (!provider) return null;
   }
+  if (provider.kind === 'llamacpp') {
+    const key = observationKey(provider, initial.modelId);
+    if (!verifying.has(key)) {
+      const pending = verifyContext(provider, initial.modelId).then((result) => {
+        const previous = observations.get(key);
+        if (!result.effectiveContext && previous) {
+          result.lastVerifiedContext = previous.effectiveContext || previous.lastVerifiedContext;
+        }
+        observations.delete(key);
+        if (observations.size >= 256) observations.delete(observations.keys().next().value);
+        observations.set(key, result);
+      }).finally(() => verifying.delete(key));
+      verifying.set(key, pending);
+    }
+    await verifying.get(key);
+    provider = customProviders().find((p) => p.id === initial.providerId);
+    if (!provider || provider.kind !== 'llamacpp' || key !== observationKey(provider, initial.modelId)) {
+      throw new Error('Provider changed during context verification. Retry the selection.');
+    }
+    const context = contextFor(provider, initial.modelId);
+    if (strict && !context.effectiveContext) {
+      throw new Error(`Could not verify llama.cpp context for ${initial.modelId}: ${context.error || 'missing runtime context'}`);
+    }
+  }
+  if (configure && ['pi', 'opencode'].includes(agent)) {
+    await applyCustomProvider(provider, [agent], { sync: false });
+  }
+  return resolveModelEndpoint(model);
+}
+
+function piCompactionSettings(context) {
+  const { reserve, keepRecent } = cliContextSettings(context).pi;
+  return { reserveTokens: reserve, keepRecentTokens: keepRecent };
 }
 
 module.exports = {
@@ -899,5 +1002,5 @@ module.exports = {
   buildCodexProviderToml, buildInteractiveCmd,
   parseNumCtx, parseCtx, parseSearch, parseTags, usage, effectiveCtx,
   extractProviderModelMeta, parseProviderModelsPayload, piCompactionForContext,
-  applyCustomProvider, syncCustomProviderForModel,
+  applyCustomProvider, prepareModelEndpoint, piCompactionSettings, contextLaunchSettings, shellEnv, customModelConfig,
 };

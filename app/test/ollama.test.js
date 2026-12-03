@@ -218,8 +218,8 @@ test('applyCustomProvider syncs live /v1/models context and writes Pi compaction
     assert.equal(oc.provider.llama.models['small-32k'].limit.context, 32768);
 
     const piSettings = JSON.parse(fs.readFileSync(path.join(tmpHome, '.pi', 'agent', 'settings.json'), 'utf8'));
-    assert.deepEqual(piSettings.compaction.modelOverrides['llama/big-64k'], { reserveTokens: 16384, keepRecentTokens: 16384 });
-    assert.deepEqual(piSettings.compaction.modelOverrides['llama/small-32k'], { reserveTokens: 10240, keepRecentTokens: 7168 });
+    assert.deepEqual(piSettings.compaction.modelOverrides['llama/big-64k'], { reserveTokens: 12288, keepRecentTokens: 16384 });
+    assert.deepEqual(piSettings.compaction.modelOverrides['llama/small-32k'], { reserveTokens: 12288, keepRecentTokens: 10240 });
   } finally {
     srv.close();
     process.env.HOME = origHome;

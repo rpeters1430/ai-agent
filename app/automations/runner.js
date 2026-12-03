@@ -2,6 +2,7 @@
 // Runs one automation job: clone, checkout in its own worktree, run the agent in tmux, then post/push the result.
 const fs = require('fs');
 const path = require('path');
+const ollama = require('../ollama');
 const { HEADLESS_AGENTS: HEADLESS } = require('../agents');
 const { LOOP_EXIT } = require('../agentstream');
 const { comment, gh, whoami } = require('./github');
@@ -101,6 +102,8 @@ async function runJob(job, handle) {
   // Run the agent in a tmux session so it can be watched live from the UI.
   step(job, `${a.label} is working`);
   const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
+  const endpoint = job.model && ollama.OLLAMA_CLI_KEYS.includes(job.agent)
+    ? await ollama.prepareModelEndpoint(job.model, job.agent) : null;
   const script = [
     // Saved API keys are sourced from ~/.agent-hub/env.sh, never written into run.sh.
     ...(store.ctx.envSource ? [store.ctx.envSource()] : []),
@@ -109,7 +112,7 @@ async function runJob(job, handle) {
     `P="$(cat ${q(path.join(jdir, 'prompt.md'))})"`,
     `echo "== Agent Hub automation: ${a.label} (job ${job.id}) — log is saved in Automations"`,
     'set -o pipefail',
-    `${a.cmd(job.model, settings().loopLimit)} 2>&1 | tee ${q(path.join(jdir, 'log.txt'))}`,
+    `${a.cmd(job.model, settings().loopLimit, endpoint)} 2>&1 | tee ${q(path.join(jdir, 'log.txt'))}`,
     'code=$?',
     `echo "$code" > ${q(path.join(jdir, 'exit.tmp'))} && mv ${q(path.join(jdir, 'exit.tmp'))} ${q(path.join(jdir, 'exit'))}`,
     'echo; echo "[agent exited with code $code - Agent Hub is posting the result. This window closes in 2 minutes.]"',

@@ -14,10 +14,10 @@ const AGENTS = {
     cmd: 'claude',
     yolo: 'claude --dangerously-skip-permissions',
     pkg: '@anthropic-ai/claude-code',
-    headless: (m, g) => {
-      const ep = m ? ollama.resolveModelEndpoint(m) : null;
+    headless: (m, g, endpoint) => {
+      const ep = endpoint || (m ? ollama.resolveModelEndpoint(m) : null);
       const anthropicBase = ep ? (ep.ollamaBase || ep.baseUrl.replace(/\/v1\/?$/, '')) : '';
-      const envPrefix = ep ? `env ANTHROPIC_BASE_URL=${shQ(anthropicBase)} ANTHROPIC_AUTH_TOKEN=${shQ(ep.apiKey)} ANTHROPIC_API_KEY=${shQ(ep.apiKey)} ` : '';
+      const envPrefix = ep ? `env ${ollama.shellEnv(ollama.contextLaunchSettings('claude', ep).env)}ANTHROPIC_BASE_URL=${shQ(anthropicBase)} ANTHROPIC_AUTH_TOKEN=${shQ(ep.apiKey)} ANTHROPIC_API_KEY=${shQ(ep.apiKey)} ` : '';
       const modelFlag = m ? ` --model ${shQ(ep ? ep.modelId : m)}` : '';
       return guarded('claude', g, `${envPrefix}claude --dangerously-skip-permissions${modelFlag}${g ? ' --output-format stream-json --verbose' : ''} -p "$P"`);
     },
@@ -28,8 +28,8 @@ const AGENTS = {
     cmd: 'codex',
     yolo: 'codex --dangerously-bypass-approvals-and-sandbox',
     pkg: '@openai/codex',
-    headless: (m, g) => {
-      const ep = m ? ollama.resolveModelEndpoint(m) : null;
+    headless: (m, g, endpoint) => {
+      const ep = endpoint || (m ? ollama.resolveModelEndpoint(m) : null);
       let envPrefix = '';
       let provCfg = m ? ` -m ${shQ(m)}` : '';
       if (ep) {
@@ -40,7 +40,8 @@ const AGENTS = {
           : `model_providers.${provId}={name="Ollama",base_url=${JSON.stringify(ep.baseUrl)},wire_api="responses"}`;
         provCfg = ` -c ${shQ(`model_provider="${provId}"`)} -c ${shQ(cfgVal)} -m ${shQ(ep.modelId)}`;
       }
-      return guarded('codex', g, `${envPrefix}codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check${provCfg}${g ? ' --json' : ''} "$P"`);
+      const contextFlags = ollama.contextLaunchSettings('codex', ep).args.map(shQ).join(' ');
+      return guarded('codex', g, `${envPrefix ? `env ${envPrefix}` : ''}codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check${provCfg} ${contextFlags}${g ? ' --json' : ''} "$P"`);
     },
   },
   opencode: {
@@ -87,12 +88,13 @@ const AGENTS = {
     cmd: 'qwen',
     yolo: 'qwen -y',
     pkg: '@qwen-code/qwen-code',
-    headless: (m, g) => {
-      const ep = m ? ollama.resolveModelEndpoint(m) : null;
+    headless: (m, g, endpoint) => {
+      const ep = endpoint || (m ? ollama.resolveModelEndpoint(m) : null);
       const ollamaFlags = ep
         ? ` --auth-type openai --openai-base-url ${shQ(ep.baseUrl)} --openai-api-key ${shQ(ep.apiKey)} -m ${shQ(ep.modelId)}`
         : (m ? ` -m ${shQ(m)}` : '');
-      return guarded('qwen', g, `qwen -y${ollamaFlags}${g ? ' --output-format stream-json' : ''} -p "$P"`);
+      const env = ollama.shellEnv(ollama.contextLaunchSettings('qwen', ep).env);
+      return guarded('qwen', g, `${env ? `env ${env}` : ''}qwen -y${ollamaFlags}${g ? ' --output-format stream-json' : ''} -p "$P"`);
     },
   },
   cline: {
@@ -101,8 +103,12 @@ const AGENTS = {
     cmd: 'cline',
     yolo: 'cline -y',
     pkg: 'cline',
-    headless: (m, g) => {
-      const ep = m ? ollama.resolveModelEndpoint(m) : null;
+    headless: (m, g, endpoint) => {
+      const ep = endpoint || (m ? ollama.resolveModelEndpoint(m) : null);
+      if (ep?.context) {
+        const { env, args } = ollama.contextLaunchSettings('cline', ep);
+        return guarded('cline', g, `env ${ollama.shellEnv(env)}cline -y${g ? ' --json' : ''} ${args.map(shQ).join(' ')} -m ${shQ(ep.modelId)} "$P"`);
+      }
       if (ep) {
         const setup = `CLINE_DIR="\${JOBDIR:-$(mktemp -d)}/cline"; export CLINE_DIR; cline auth -p openai -b ${shQ(ep.baseUrl)} -k ${shQ(ep.apiKey)} -m ${shQ(ep.modelId)} >/dev/null 2>&1`;
         return `${setup} && ${guarded('cline', g, `cline -y${g ? ' --json' : ''} -m ${shQ(ep.modelId)} "$P"`)}`;
