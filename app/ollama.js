@@ -410,6 +410,11 @@ function contextLaunchSettings(agent, endpoint, dir) {
     if (!dir) {
       fs.mkdirSync(HUB_DIR, { recursive: true, mode: 0o700 });
       dir = fs.mkdtempSync(path.join(HUB_DIR, `${agent}-context-`));
+      if (agent === 'pi') {
+        const sessions = path.join(PI_DIR, 'sessions');
+        fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
+        fs.symlinkSync(sessions, path.join(dir, 'sessions'), 'dir');
+      }
     }
     if (agent === 'pi') {
       env.PI_CODING_AGENT_DIR = dir;
