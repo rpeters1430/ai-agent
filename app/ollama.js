@@ -415,7 +415,7 @@ function contextLaunchSettings(agent, endpoint, dir) {
       env.PI_CODING_AGENT_DIR = dir;
       env.PI_OFFLINE = '1';
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      for (const name of ['extensions', 'skills', 'prompts', 'themes']) {
+      for (const name of ['extensions', 'skills', 'prompts', 'themes', 'npm', 'git']) {
         const source = path.join(PI_DIR, name);
         const target = path.join(dir, name);
         if (fs.existsSync(source) && !fs.existsSync(target)) fs.symlinkSync(source, target, 'dir');
