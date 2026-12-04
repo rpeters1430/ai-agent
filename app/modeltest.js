@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const ollama = require('./ollama');
+const { resolveContext } = require('./context');
 const { LOOP_EXIT } = require('./agentstream');
 
 const HOME = process.env.HOME || '/home/dev';
@@ -122,42 +123,22 @@ function verdict(sum, chk, timedOut, mode = 'coding') {
 }
 
 function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
-  const ep = typeof baseOrEp === 'string'
+  let ep = typeof baseOrEp === 'string'
     ? { providerId: ollama.PROVIDER_ID, name: 'Ollama', baseUrl: `${baseOrEp}/v1`, ollamaBase: baseOrEp, apiKey: 'ollama', modelId: model, isCustom: false }
     : baseOrEp;
+  if (!ep.context) {
+    ep = {
+      ...ep, vision: ep.vision ?? mInfo?.vision, reasoning: ep.reasoning ?? mInfo?.thinking,
+      hasKey: ep.hasKey ?? (ep.isCustom && !!ep.apiKey),
+      context: resolveContext({ contextWindow: ep.contextWindow || ollama.effectiveCtx(mInfo || {}) }, ep.modelId),
+    };
+  }
   const launch = ollama.contextLaunchSettings(agent, ep, path.join(tmp, agent));
   const env = { ...process.env, ...launch.env, PWD: repo }; // OpenCode takes the project from $PWD, not the real cwd
-  const context = ep.context || { cliContext: ep.contextWindow || 32768, maxOutputTokens: 8192 };
   if (agent === 'opencode') {
-    // Merged over user config, so the model doesn't need to be applied first.
-    const f = path.join(tmp, 'opencode.json');
-    const provObj = ep.isCustom
-      ? {
-          npm: '@ai-sdk/openai-compatible',
-          name: ep.name,
-          options: { baseURL: ep.baseUrl, ...(ep.apiKey ? { apiKey: ep.apiKey } : {}) },
-          models: { [ep.modelId]: ollama.customModelConfig('opencode', ep.modelId, context, ep) },
-        }
-      : ollama.opencodeProvider(ep.ollamaBase, [mInfo]);
-    fs.writeFileSync(f, JSON.stringify({ $schema: 'https://opencode.ai/config.json', provider: { [ep.providerId]: provObj } }));
-    env.OPENCODE_CONFIG = f;
-    return { env, cmd: ['opencode', 'run', '--auto', '--format', 'json', '-m', `${ep.providerId}/${ep.modelId}`, task] };
+    return { env, cmd: ['opencode', 'run', '--auto', '--format', 'json', '-m', ep.providerId + '/' + ep.modelId, task] };
   }
   if (agent === 'pi') {
-    const d = path.join(tmp, 'pi');
-    fs.mkdirSync(d, { recursive: true });
-    const provObj = ep.isCustom
-      ? { baseUrl: ep.baseUrl, api: 'openai-completions', apiKey: ep.apiKey, models: [ollama.customModelConfig('pi', ep.modelId, context, ep)] }
-      : ollama.piProvider(ep.ollamaBase, [mInfo]);
-    fs.writeFileSync(path.join(d, 'models.json'), JSON.stringify({ providers: { [ep.providerId]: provObj } }));
-    const compaction = ep.context ? ollama.piCompactionSettings(context)
-      : ollama.piCompactionForContext(provObj.models[0].contextWindow);
-    fs.writeFileSync(path.join(d, 'settings.json'), JSON.stringify({ defaultProvider: ep.providerId, defaultModel: ep.modelId,
-      ...(compaction ? { compaction: { modelOverrides: {
-        [`${ep.providerId}/${ep.modelId}`]: compaction,
-      } } } : {}),
-    }));
-    env.PI_CODING_AGENT_DIR = d;
     return { env, cmd: ['pi', '--provider', ep.providerId, '--model', ep.modelId, '--mode', 'json', '-p', task] };
   }
   if (agent === 'claude') {
@@ -191,44 +172,28 @@ function buildCliCommand(agent, model, baseOrEp, mInfo, tmp, repo, task) {
     env.QWEN_CODE_SUPPRESS_YOLO_WARNING = '1';
     return {
       env,
-      cmd: ['qwen', '-y', '--bare', '--auth-type', 'openai', '--openai-base-url', ep.baseUrl, '--openai-api-key', ep.apiKey, '-m', ep.modelId, '--output-format', 'stream-json', '--max-tool-calls', String(MAX_TOOLS), task],
+      cmd: ['qwen', '-y', '--auth-type', 'openai', '--openai-base-url', ep.baseUrl, '--openai-api-key', ep.apiKey, '-m', ep.modelId, '--output-format', 'stream-json', '--max-tool-calls', String(MAX_TOOLS), task],
     };
   }
   if (agent === 'cline') {
-    if (ep.context) return { env, cmd: ['cline', '-y', '--json', ...launch.args, '-m', ep.modelId, task] };
-    const d = path.join(tmp, 'cline');
-    const settingsDir = path.join(d, 'data', 'settings');
-    fs.mkdirSync(settingsDir, { recursive: true });
-    fs.writeFileSync(path.join(settingsDir, 'providers.json'), JSON.stringify({
-      providers: {
-        'openai-compatible': {
-          settings: { provider: 'openai-compatible', baseUrl: ep.baseUrl, apiKey: ep.apiKey },
-          tokenSource: 'manual',
-        },
-      },
-    }, null, 2));
-    env.CLINE_DIR = d;
-    return { env, cmd: ['cline', '-y', '--json', '-m', ep.modelId, task] };
+    return { env, cmd: ['cline', '-y', '--json', ...launch.args, '-m', ep.modelId, task] };
   }
   throw new Error(`Unsupported CLI for local/custom model test: ${agent}`);
 }
 
 async function runOne(model, agent, mode = 'coding') {
-  const ep = await ollama.prepareModelEndpoint(model, agent, { configure: false });
-  if (!ep) throw new Error('No Ollama URL or matching custom provider configured');
-  const mInfo = ep.isCustom
-    ? { name: ep.modelId }
-    : { name: ep.modelId, ...(await ollama.describeModel(ep.modelId)) };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-test-'));
-  const repo = path.join(tmp, 'repo');
-  fs.mkdirSync(repo);
-  makeRepo(repo);
-  const task = mode === 'tool_smoke' ? SMOKE_TASK : CODING_TASK;
-  const { env, cmd } = buildCliCommand(agent, model, ep, mInfo, tmp, repo, task);
-  const sumFile = path.join(tmp, 'summary.json');
   const started = Date.now();
   let timedOut = false, stderr = '';
   try {
+    const ep = await ollama.prepareModelEndpoint(model, agent, { dir: path.join(tmp, agent) });
+    if (!ep) throw new Error('No Ollama URL or matching custom provider configured');
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo);
+    makeRepo(repo);
+    const task = mode === 'tool_smoke' ? SMOKE_TASK : CODING_TASK;
+    const { env, cmd } = buildCliCommand(agent, model, ep, null, tmp, repo, task);
+    const sumFile = path.join(tmp, 'summary.json');
     await new Promise((resolve) => {
       const child = spawn(
         process.execPath,

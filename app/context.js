@@ -9,10 +9,10 @@ function tokenCount(value) {
 }
 
 function resolveContext(provider, model, observation, now = Date.now()) {
-  const meta = Object.hasOwn(provider.modelMeta || {}, model) ? provider.modelMeta[model] : {};
+  const meta = Object.hasOwn(provider.modelMeta || {}, model) ? provider.modelMeta[model] ?? {} : {};
   const override = Object.hasOwn(provider.contextOverrides || {}, model) ? provider.contextOverrides[model] : {};
-  const llama = provider.kind === 'llamacpp';
-  const cached = llama && observation?.model === model && observation.baseUrl === provider.baseUrl ? observation : null;
+  const llama = provider.kind === 'llamacpp' || observation?.kind === 'llamacpp';
+  const cached = observation?.model === model && observation.baseUrl === provider.baseUrl ? observation : null;
   const stale = cached?.effectiveContext && now - cached.checkedAt >= CACHE_TTL;
   const effectiveContext = stale ? null : cached?.effectiveContext || null;
   const advertisedContext = tokenCount(meta.contextWindow);
@@ -33,6 +33,7 @@ function resolveContext(provider, model, observation, now = Date.now()) {
     trainingContext: tokenCount(meta.trainingContext),
     allocatedContext: null,
     parallelSlots: effectiveContext ? cached.parallelSlots || null : null,
+    serverBuild: cached?.serverBuild || null,
     effectiveContext,
     advertisedContext,
     overrideContext,
@@ -45,29 +46,49 @@ function resolveContext(provider, model, observation, now = Date.now()) {
     checkedAt: cached?.checkedAt || null,
     lastVerifiedContext: cached?.effectiveContext || cached?.lastVerifiedContext || null,
     error: cached?.error || null,
+    warning: effectiveContext ? null : `Context for ${model} is unverified. Using ${cliContext.toLocaleString('en-US')} tokens (${overrideContext ? 'manual override' : !llama && advertisedContext ? 'provider advertisement' : 'fallback estimate'}).${cached?.error ? ` ${cached.error}` : ''}`,
   };
 }
 
-async function verifyContext(provider, model, { request = fetch, timeoutMs = 30000 } = {}) {
+async function verifyContext(provider, model, { request = fetch, timeoutMs = 30000, autoload = true } = {}) {
   const result = { model, baseUrl: provider.baseUrl };
   const url = new URL(provider.baseUrl);
   url.pathname = url.pathname.replace(/(?:\/v1)?\/?$/, '/props');
   url.search = '';
   url.hash = '';
   url.searchParams.set('model', model);
-  url.searchParams.set('autoload', 'true');
+  url.searchParams.set('autoload', String(autoload));
   try {
     const response = await request(url, {
       headers: { Accept: 'application/json', ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}) },
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok) throw new Error(`llama.cpp /props returned HTTP ${response.status}`);
+    if (/llama\.cpp/i.test(response.headers.get('server') || '')) result.kind = 'llamacpp';
+    if (!response.ok) throw new Error(`/props returned HTTP ${response.status}`);
     const props = await response.json();
-    // llama.cpp reports slot_n_ctx here. total_slots is a count, and the
-    // implementation may share KV cache or cap a slot below its allocation.
-    result.effectiveContext = tokenCount(props?.default_generation_settings?.n_ctx);
+    // Upstream get_res_props serializes the slot context (slot_n_ctx).
+    // Router-wide properties lack generation defaults, and total_slots is
+    // a count, regardless of how the build allocates or shares KV cache.
+    const nCtx = tokenCount(props?.default_generation_settings?.n_ctx);
     result.parallelSlots = tokenCount(props?.total_slots);
-    if (!result.effectiveContext) throw new Error('llama.cpp /props did not report a per-slot context');
+    if (!nCtx || !result.parallelSlots) throw new Error('llama.cpp /props did not report a per-slot context');
+    result.kind = 'llamacpp';
+    result.serverBuild = typeof props.build_info === 'string' ? props.build_info : null;
+    if (props.endpoint_slots) {
+      const slotsUrl = new URL(url);
+      slotsUrl.pathname = slotsUrl.pathname.replace(/\/props$/, '/slots');
+      const slotsResponse = await request(slotsUrl, {
+        headers: { Accept: 'application/json', ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}) },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (slotsResponse.ok) {
+        const slots = await slotsResponse.json();
+        if (Array.isArray(slots) && slots.some((slot) => tokenCount(slot.n_ctx) && tokenCount(slot.n_ctx) !== nCtx)) {
+          throw new Error('llama.cpp /props context disagrees with the runtime slot context');
+        }
+      }
+    }
+    result.effectiveContext = nCtx;
   } catch (err) {
     result.error = err.message;
   }
@@ -84,7 +105,7 @@ function cliContextSettings(ctx) {
       context, output, compactAt: ctx.compactAt, reserve: ctx.reserveTokens,
       keepRecent: Math.max(1, Math.min(16384, Math.floor(ctx.compactAt / 2))),
     },
-    opencode: { context, output, input: ctx.effectiveContext ? ctx.compactAt : null },
+    opencode: { context, output, input: ctx.compactAt },
     claude: {
       context, output, compactPercent: Math.max(1, Math.floor(100 * ctx.compactAt / context)),
     },

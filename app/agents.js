@@ -49,21 +49,28 @@ const AGENTS = {
     bin: 'opencode',
     cmd: 'opencode',
     pkg: 'opencode-ai',
-    headless: (m, g) => guarded('opencode', g, `opencode run --auto${g ? ' --format json' : ''}${m ? ` -m ${shQ(m.includes('/') ? m : `ollama/${m}`)}` : ''} "$P"`),
+    headless: (m, g, endpoint) => {
+      const selected = endpoint ? `${endpoint.providerId}/${endpoint.modelId}` : m && (m.includes('/') ? m : `ollama/${m}`);
+      const env = ollama.shellEnv(endpoint?.launch?.env || {});
+      return guarded('opencode', g, `${env ? `env ${env}` : ''}opencode run --auto${g ? ' --format json' : ''}${selected ? ` -m ${shQ(selected)}` : ''} "$P"`);
+    },
   },
   pi: {
     label: 'Pi',
     bin: 'pi',
     cmd: 'pi',
     pkg: '@earendil-works/pi-coding-agent',
-    headless: (m, g) => {
+    headless: (m, g, endpoint) => {
       let modelFlag = '';
-      if (m) {
+      if (endpoint) {
+        modelFlag = ` --provider ${shQ(endpoint.providerId)} --model ${shQ(endpoint.modelId)}`;
+      } else if (m) {
         const i = m.indexOf('/');
         const hasProv = i > 0 && !m.startsWith('hf.co/') && /^[a-z0-9_-]+$/.test(m.slice(0, i));
         modelFlag = hasProv ? ` --provider ${shQ(m.slice(0, i))} --model ${shQ(m.slice(i + 1))}` : ` --provider ollama --model ${shQ(m)}`;
       }
-      return guarded('pi', g, `pi${modelFlag}${g ? ' --mode json' : ''} -p "$P"`);
+      const env = ollama.shellEnv(endpoint?.launch?.env || {});
+      return guarded('pi', g, `${env ? `env ${env}` : ''}pi${modelFlag}${g ? ' --mode json' : ''} -p "$P"`);
     },
   },
   agy: {

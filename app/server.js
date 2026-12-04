@@ -585,6 +585,7 @@ app.post('/api/sessions', wrap(async (req, res) => {
     if (model && ollama.OLLAMA_CLI_KEYS.includes(agent)) {
       if (!ollama.MODEL_RE.test(model)) throw new Error('invalid model');
       const endpoint = await ollama.prepareModelEndpoint(model, agent);
+      if (!endpoint) throw new Error('Set the Ollama URL or add an OpenAI-compatible server in the Models tab first');
       cmd = ollama.buildInteractiveCmd(agent, model, { yolo, endpoint });
       if (endpoint?.context) {
         context = {
@@ -592,25 +593,30 @@ app.post('/api/sessions', wrap(async (req, res) => {
           verification: endpoint.context.verification,
           checkedAt: endpoint.context.checkedAt,
           cli: cliContextSettings(endpoint.context)[agent],
+          warning: endpoint.context.warning,
         };
       }
       label += ` · ${model}`;
     }
   }
-  const existing = new Set((await tmuxSessions()).map((s) => s.name));
-  const base = tmuxName(`${agentKey}-${repo || 'home'}${wt ? '-' + wt : ''}`);
-  let name = base, i = 2;
-  while (existing.has(name)) name = `${base}-${i++}`;
-  // Saved API keys come from ~/.agent-hub/env.sh (mode 600) rather than the command line, where `ps` would show them.
-  // Keep the pane alive after the agent exits so output isn't lost.
-  const script = `${envstore.sourceLine()}; ${cmd}; code=$?; echo; echo "[${label} exited with code $code - dropping to shell]"; exec bash -l`;
-  const r = await run('tmux', ['new-session', '-d', '-s', name, '-c', cwd, '-x', '220', '-y', '50', 'bash', '-lc', script]);
-  if (!r.ok) throw new Error(r.stderr.trim() || 'tmux failed');
-  await run('tmux', ['set-option', '-t', name, '@agent', agentKey]);
-  await run('tmux', ['set-option', '-t', name, '@repo', repo || '']);
-  await run('tmux', ['set-option', '-t', name, '@label', label]);
-  await run('tmux', ['set-option', '-t', name, '@wt', wt]);
-  if (context) await run('tmux', ['set-option', '-t', name, '@hub_context', JSON.stringify(context)]);
+  const name = await automations.withLock('interactive-session', async () => {
+    const existing = new Set((await tmuxSessions()).map((s) => s.name));
+    const base = tmuxName(`${agentKey}-${repo || 'home'}${wt ? '-' + wt : ''}`);
+    let name = base, i = 2;
+    while (existing.has(name)) name = `${base}-${i++}`;
+    // Saved API keys come from ~/.agent-hub/env.sh (mode 600) rather than the command line, where `ps` would show them.
+    // Keep the pane alive after the agent exits so output isn't lost.
+    const warning = context?.warning ? ollama.contextWarningCommand(context.warning) + '; ' : '';
+    const script = `${envstore.sourceLine()}; ${warning}${cmd}; code=$?; echo; echo "[${label} exited with code $code - dropping to shell]"; exec bash -l`;
+    const r = await run('tmux', ['new-session', '-d', '-s', name, '-c', cwd, '-x', '220', '-y', '50', 'bash', '-lc', script]);
+    if (!r.ok) throw new Error(r.stderr.trim() || 'tmux failed');
+    await run('tmux', ['set-option', '-t', name, '@agent', agentKey]);
+    await run('tmux', ['set-option', '-t', name, '@repo', repo || '']);
+    await run('tmux', ['set-option', '-t', name, '@label', label]);
+    await run('tmux', ['set-option', '-t', name, '@wt', wt]);
+    if (context) await run('tmux', ['set-option', '-t', name, '@hub_context', JSON.stringify(context)]);
+    return name;
+  });
   res.json({ ok: true, name, context });
 }));
 

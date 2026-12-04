@@ -26,6 +26,20 @@ test('selected router model uses reported per-slot context without dividing by s
   assert.equal(ctx.verification, 'verified');
 });
 
+test('rejects a reported context that disagrees with exposed llama.cpp slots', async () => {
+  const runtime = await verifyContext(provider, 'a', { request: async (url) => url.pathname === '/props'
+    ? Response.json({
+        total_slots: 2, build_info: 'b9000', endpoint_slots: true,
+        default_generation_settings: { n_ctx: 65536 },
+      })
+    : Response.json([{ id: 0, n_ctx: 32768 }, { id: 1, n_ctx: 32768 }]),
+  });
+  const context = resolveContext(provider, 'a', runtime);
+  assert.equal(context.serverBuild, 'b9000');
+  assert.equal(context.effectiveContext, null);
+  assert.match(context.warning, /disagrees with the runtime slot context/);
+});
+
 test('missing or stale runtime data and model switching have explicit status', async () => {
   const runtime = await verifyContext(provider, 'a', { request: async () => Response.json({ n_ctx_train: 131072 }) });
   assert.equal(runtime.error, 'llama.cpp /props did not report a per-slot context');
@@ -49,18 +63,32 @@ test('router discovery stays load-free and launches revalidate only the selected
   const path = require('node:path');
   const http = require('node:http');
   const requests = [];
-  let aContext = 32768;
+  let ornithContext = 65536;
+  let ollamaContext = 0;
+  let ollamaLoadContext = 65536;
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     requests.push(url.pathname === '/props' ? url.searchParams.get('model') : url.pathname);
     res.setHeader('Content-Type', 'application/json');
     if (url.pathname === '/v1/models') {
       res.end(JSON.stringify({ data: [
-        { id: 'a', owned_by: 'llamacpp', context_length: 131072 }, { id: 'b', owned_by: 'llamacpp' },
+        { id: 'Ornith', owned_by: 'llamacpp', context_length: 131072 }, { id: 'LFM3', owned_by: 'llamacpp' },
       ] }));
     } else if (url.pathname === '/props') {
-      const nCtx = url.searchParams.get('model') === 'a' ? aContext : 16384;
+      const nCtx = url.searchParams.get('model') === 'Ornith' ? ornithContext : 32768;
       res.end(JSON.stringify(nCtx ? { total_slots: 4, default_generation_settings: { n_ctx: nCtx } } : {}));
+    } else if (url.pathname === '/api/show') {
+      res.end(JSON.stringify({ parameters: 'num_ctx 32768', capabilities: ['tools'] }));
+    } else if (url.pathname === '/api/generate') {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks));
+        if (body.model === 'qwen3:8b' && body.prompt === '') ollamaContext = ollamaLoadContext;
+        res.end(JSON.stringify({ done: true }));
+      });
+    } else if (url.pathname === '/api/ps') {
+      res.end(JSON.stringify({ models: ollamaContext ? [{ name: 'qwen3:8b', context_length: ollamaContext }] : [] }));
     } else {
       res.writeHead(404).end();
     }
@@ -79,38 +107,71 @@ test('router discovery stays load-free and launches revalidate only the selected
   });
   const ollama = require('../ollama');
   const { buildCliCommand } = require('../modeltest');
-  const saved = { ...provider, id: 'edge', name: 'Edge', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, models: ['a', 'b'] };
+  const saved = {
+    ...provider, id: 'edge', name: 'Edge', kind: 'openai',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    models: ['Ornith', 'LFM3'], modelMeta: {},
+    contextOverrides: { Ornith: { maxOutputTokens: 4096 } },
+  };
   fs.mkdirSync(path.join(home, '.agent-hub'));
-  fs.writeFileSync(path.join(home, '.agent-hub', 'settings.json'), JSON.stringify({ customProviders: [saved] }));
-
-  const applied = await ollama.applyCustomProvider(saved);
+  fs.writeFileSync(path.join(home, '.agent-hub', 'settings.json'), JSON.stringify({ customProviders: [saved], ollama: { url: saved.baseUrl.slice(0, -3) } }));
+  assert.deepEqual(ollama.applied().availableCustom, ['edge/Ornith', 'edge/LFM3']);
+  await ollama.applyCustomProvider(saved, []);
   assert.deepEqual(requests, ['/v1/models']);
-  assert.deepEqual(applied.provider.modelMeta.a, { trainingContext: 131072 });
-  const endpoint = await ollama.prepareModelEndpoint('edge/a', 'pi');
-  assert.deepEqual(requests, ['/v1/models', 'a']);
-  assert.equal(endpoint.context.cliContext, 32768);
-  const piModels = path.join(home, '.pi', 'agent', 'models.json');
-  const configured = JSON.parse(fs.readFileSync(piModels)).providers.edge.models[0];
-  assert.equal(configured.contextWindow, 32768);
-  assert.equal(configured.maxTokens, 4096);
+
+  const endpoint = await ollama.prepareModelEndpoint('edge/Ornith', 'pi');
+  assert.equal(endpoint.context.verification, 'verified');
+  assert.equal(endpoint.context.cliContext, 65536);
+  assert.equal(endpoint.context.trainingContext, 131072);
+  const modelConfig = (launch) => JSON.parse(fs.readFileSync(path.join(launch.env.PI_CODING_AGENT_DIR, 'models.json')));
+  assert.equal(modelConfig(endpoint.launch).providers.edge.models[0].contextWindow, 65536);
+  assert.equal(modelConfig(endpoint.launch).providers.edge.models[0].maxTokens, 4096);
+  assert.ok(!fs.existsSync(path.join(home, '.pi', 'agent', 'models.json')));
+
+  const lfm = await ollama.prepareModelEndpoint('edge/LFM3', 'pi');
+  assert.equal(modelConfig(lfm.launch).providers.edge.models[0].contextWindow, 32768);
+  const [ornithAgain, lfmAgain] = await Promise.all([
+    ollama.prepareModelEndpoint('edge/Ornith', 'pi'),
+    ollama.prepareModelEndpoint('edge/LFM3', 'pi'),
+  ]);
+  assert.equal(modelConfig(ornithAgain.launch).providers.edge.models[0].contextWindow, 65536);
+  assert.equal(modelConfig(lfmAgain.launch).providers.edge.models[0].contextWindow, 32768);
+  assert.equal(modelConfig(endpoint.launch).providers.edge.models[0].contextWindow, 65536);
+  assert.notEqual(ornithAgain.launch.env.PI_CODING_AGENT_DIR, lfmAgain.launch.env.PI_CODING_AGENT_DIR);
+  assert.deepEqual(requests.filter((item) => item !== '/v1/models').sort(), ['LFM3', 'LFM3', 'Ornith', 'Ornith']);
 
   const dir = fs.mkdtempSync(path.join(home, 'lab-'));
   const builds = Object.fromEntries(ollama.OLLAMA_CLI_KEYS.map((agent) => [
-    agent, buildCliCommand(agent, 'edge/a', endpoint, {}, dir, home, 'task'),
+    agent, buildCliCommand(agent, 'edge/Ornith', endpoint, {}, dir, home, 'task'),
   ]));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(builds.pi.env.PI_CODING_AGENT_DIR, 'models.json'))).providers.edge.models[0].maxTokens, 4096);
-  assert.deepEqual(JSON.parse(fs.readFileSync(builds.opencode.env.OPENCODE_CONFIG)).provider.edge.models.a.limit, { context: 32768, output: 4096, input: 24576 });
-  assert.equal(builds.claude.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '32768');
-  assert.ok(builds.codex.cmd.includes('model_context_window=32768'));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(builds.qwen.env.QWEN_HOME, 'settings.json'))).modelProviders.openai[0].generationConfig.contextWindowSize, 32768);
+  assert.equal(modelConfig(builds.pi).providers.edge.models[0].maxTokens, 4096);
+  assert.deepEqual(JSON.parse(fs.readFileSync(builds.opencode.env.OPENCODE_CONFIG)).provider.edge.models.Ornith.limit, { context: 65536, output: 4096, input: 57344 });
+  assert.equal(builds.claude.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '65536');
+  assert.ok(builds.codex.cmd.includes('model_context_window=65536'));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(builds.qwen.env.QWEN_HOME, 'settings.json'))).modelProviders.openai[0].generationConfig.contextWindowSize, 65536);
   const cline = JSON.parse(fs.readFileSync(path.join(builds.cline.env.CLINE_DIR, 'data', 'settings', 'providers.json')));
   assert.equal(cline.providers['openai-compatible'].settings.contextWindow, endpoint.context.compactAt);
 
-  assert.equal((await ollama.prepareModelEndpoint('edge/b', null)).context.cliContext, 16384);
-  aContext = 12288;
-  assert.equal((await ollama.prepareModelEndpoint('edge/a', null)).context.cliContext, 12288);
-  aContext = 0;
-  await assert.rejects(() => ollama.prepareModelEndpoint('edge/a', 'pi'), /Could not verify llama\.cpp context/);
+  ornithContext = 49152;
+  assert.equal((await ollama.prepareModelEndpoint('edge/Ornith', 'pi')).context.cliContext, 49152);
+  ornithContext = 0;
+  const fallback = await ollama.prepareModelEndpoint('edge/Ornith', 'pi');
+  assert.equal(fallback.context.verification, 'unverified');
+  assert.equal(fallback.context.lastVerifiedContext, 49152);
+  assert.match(fallback.context.warning, /fallback estimate/);
+  assert.equal(modelConfig(fallback.launch).providers.edge.models[0].contextWindow, 32768);
+
+  requests.length = 0;
+  const ollamaLaunch = await ollama.prepareModelEndpoint('qwen3:8b', 'pi');
+  assert.equal(ollamaLaunch.context.effectiveContext, 65536);
+  assert.equal(modelConfig(ollamaLaunch.launch).providers.ollama.models[0].contextWindow, 65536);
+  ollamaContext = 0;
+  ollamaLoadContext = 0;
+  const ollamaFallback = await ollama.prepareModelEndpoint('qwen3:8b', 'pi');
+  assert.equal(ollamaFallback.context.verification, 'advertised');
+  assert.equal(ollamaFallback.context.cliContext, 32768);
+  assert.match(ollamaFallback.context.warning, /no live context metadata/);
+  assert.deepEqual(requests.sort(), ['/api/generate', '/api/generate', '/api/ps', '/api/ps', '/api/ps', '/api/ps', '/api/show', '/api/show']);
 });
 
 test('CLI settings distinguish the verified window from input, output and compaction budgets', () => {

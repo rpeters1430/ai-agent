@@ -203,8 +203,8 @@ function renderPulls() {
 function renderLaunchModels() {
   const sel = $('#launchModel'), cur = sel.value;
   const a = ollamaState.applied || {};
-  const ollamaNames = [...new Set(OLLAMA_CLIS_ORDER.flatMap((k) => a[k] || []))].sort();
-  const customNames = [...new Set(OLLAMA_CLIS_ORDER.flatMap((k) => a.custom?.[k] || []))].sort();
+  const ollamaNames = [...new Set([...OLLAMA_CLIS_ORDER.flatMap((k) => a[k] || []), ...(ollamaState.models || []).map((m) => m.name)])].sort();
+  const customNames = [...new Set(a.availableCustom || OLLAMA_CLIS_ORDER.flatMap((k) => a.custom?.[k] || []))].sort();
   const all = [...ollamaNames, ...customNames];
   sel.replaceChildren(
     h('option', { value: '' }, 'agent default'),

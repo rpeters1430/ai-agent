@@ -3,6 +3,7 @@
 // for OpenCode, Pi, Claude Code, Codex, Qwen Code, and Cline.
 const fs = require('fs');
 const path = require('path');
+const { isDeepStrictEqual } = require('node:util');
 const { notFound } = require('./errors');
 const { resolveContext, verifyContext, tokenCount, cliContextSettings } = require('./context');
 
@@ -83,13 +84,14 @@ function parseNumCtx(parameters) {
   return m ? Number(m[2]) : null;
 }
 
-async function describeModel(name) {
-  const info = await (await ollamaFetch('/api/show', { method: 'POST', body: JSON.stringify({ model: name }) })).json();
+async function describeModel(name, base) {
+  const info = await (await ollamaFetch('/api/show', { method: 'POST', body: JSON.stringify({ model: name }) }, base)).json();
   const mi = info.model_info || {};
   const ctxKey = Object.keys(mi).find((k) => k.endsWith('.context_length'));
   const caps = info.capabilities || [];
   return {
     caps,
+    cloud: !!info.remote_host,
     ctxMax: ctxKey ? Number(mi[ctxKey]) : null,
     numCtx: parseNumCtx(info.parameters),
     tools: caps.includes('tools'),
@@ -151,6 +153,7 @@ function applied() {
     qwenDefault: cliDefaults.qwen || null,
     cline: cleanList(cliModels.cline),
     clineDefault: cliDefaults.cline || null,
+    availableCustom: customProviders().flatMap((p) => p.models.map((model) => `${p.id}/${model}`)),
     custom: {
       opencode: customOc,
       pi: customPi,
@@ -299,17 +302,16 @@ function resolveModelEndpoint(model) {
   const slash = model.indexOf('/');
   const hasProv = slash > 0 && !model.startsWith('hf.co/') && /^[a-z0-9_-]+$/.test(model.slice(0, slash));
   const prov = hasProv ? model.slice(0, slash) : PROVIDER_ID;
-  const mid = hasProv ? model.slice(slash + 1) : model;
-  if (hasProv && prov !== PROVIDER_ID) {
-    const list = Array.isArray(settings().customProviders) ? settings().customProviders : [];
-    const p = list.find((x) => x.id === prov);
-    if (!p) return null;
+  const p = prov === PROVIDER_ID ? null : customProviders().find((provider) => provider.id === prov);
+  const mid = p || (hasProv && prov === PROVIDER_ID) ? model.slice(slash + 1) : model;
+  if (p) {
     const context = contextFor(p, mid);
     return {
       providerId: p.id,
       name: p.name || p.id,
       baseUrl: String(p.baseUrl || '').replace(/\/+$/, ''),
       apiKey: p.apiKey || p.id,
+      hasKey: !!p.apiKey,
       modelId: mid,
       contextWindow: context.cliContext,
       context,
@@ -337,13 +339,15 @@ function buildInteractiveCmd(agent, model, opts = {}) {
   const yolo = !!opts.yolo;
   const slash = model.indexOf('/');
   const hasProv = slash > 0 && !model.startsWith('hf.co/') && /^[a-z0-9_-]+$/.test(model.slice(0, slash));
-  const prov = hasProv ? model.slice(0, slash) : PROVIDER_ID;
-  const mid = hasProv ? model.slice(slash + 1) : model;
-
-  if (agent === 'opencode') return `opencode -m ${shQuote(`${prov}/${mid}`)}`;
-  if (agent === 'pi') return `pi --provider ${shQuote(prov)} --model ${shQuote(mid)}`;
-
   const ep = opts.endpoint || resolveModelEndpoint(model);
+  const prov = ep?.providerId || (hasProv ? model.slice(0, slash) : PROVIDER_ID);
+  const mid = ep?.modelId || (hasProv ? model.slice(slash + 1) : model);
+
+  const launch = ep?.launch;
+  const prefix = shellEnv(launch?.env || {});
+  if (agent === 'opencode') return `${prefix}opencode -m ${shQuote(`${prov}/${mid}`)}`;
+  if (agent === 'pi') return `${prefix}pi --provider ${shQuote(prov)} --model ${shQuote(mid)}`;
+
   if (!ep) throw new Error('Set the Ollama URL or add an OpenAI-compatible server in the Models tab first');
 
   if (agent === 'claude') {
@@ -376,11 +380,21 @@ function buildInteractiveCmd(agent, model, opts = {}) {
   throw new Error(`${agent} does not support local/custom models`);
 }
 
+function contextWarningCommand(warning) {
+  return `echo ${shQuote(`Agent Hub: ${warning}`)} >&2`;
+}
+
 function shellEnv(env) {
   return Object.entries(env).map(([key, value]) => `${key}=${shQuote(value)} `).join('');
 }
 
+function writeVerifiedJson(file, data) {
+  writeJson(file, data, 0o600);
+  if (!isDeepStrictEqual(readJson(file), data)) throw new Error(`Configuration readback failed for ${path.basename(file)}`);
+}
+
 function contextLaunchSettings(agent, endpoint, dir) {
+  if (endpoint?.launch?.agent === agent) return endpoint.launch;
   const env = {};
   const args = [];
   const ctx = endpoint?.context;
@@ -392,33 +406,87 @@ function contextLaunchSettings(agent, endpoint, dir) {
     env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(limits.compactPercent);
   } else if (agent === 'codex') {
     args.push('-c', `model_context_window=${limits.context}`, '-c', `model_auto_compact_token_limit=${limits.compactAt}`);
-  } else if (agent === 'qwen' || agent === 'cline') {
+  } else if (['pi', 'opencode', 'qwen', 'cline'].includes(agent)) {
     if (!dir) {
       fs.mkdirSync(HUB_DIR, { recursive: true, mode: 0o700 });
       dir = fs.mkdtempSync(path.join(HUB_DIR, `${agent}-context-`));
     }
-    if (agent === 'qwen') {
+    if (agent === 'pi') {
+      env.PI_CODING_AGENT_DIR = dir;
+      env.PI_OFFLINE = '1';
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      for (const name of ['extensions', 'skills', 'prompts', 'themes']) {
+        const source = path.join(PI_DIR, name);
+        const target = path.join(dir, name);
+        if (fs.existsSync(source) && !fs.existsSync(target)) fs.symlinkSync(source, target, 'dir');
+      }
+      const models = readJson(PI_MODELS_FILE, {});
+      const providers = models.providers || {};
+      const previous = Object.hasOwn(providers, endpoint.providerId) ? providers[endpoint.providerId] : {};
+      writeVerifiedJson(path.join(dir, 'models.json'), { ...models, providers: {
+        ...providers,
+        [endpoint.providerId]: {
+          ...previous, baseUrl: endpoint.baseUrl, api: 'openai-completions', apiKey: endpoint.apiKey,
+          models: [
+            ...(previous.models || []).filter((model) => model.id !== endpoint.modelId),
+            customModelConfig(agent, endpoint.modelId, ctx, endpoint),
+          ],
+        },
+      } });
+      const settings = readJson(PI_SETTINGS_FILE, {});
+      const compaction = settings.compaction || {};
+      writeVerifiedJson(path.join(dir, 'settings.json'), {
+        ...settings, defaultProvider: endpoint.providerId, defaultModel: endpoint.modelId,
+        compaction: { ...compaction, enabled: true, modelOverrides: {
+          ...compaction.modelOverrides,
+          [`${endpoint.providerId}/${endpoint.modelId}`]: piCompactionSettings(ctx),
+        } },
+      });
+    } else if (agent === 'opencode') {
+      const config = {
+        compaction: { auto: true, prune: false },
+        provider: { [endpoint.providerId]: {
+          npm: '@ai-sdk/openai-compatible', name: endpoint.name,
+          options: { baseURL: endpoint.baseUrl },
+          models: { [endpoint.modelId]: customModelConfig(agent, endpoint.modelId, ctx, endpoint) },
+        } },
+      };
+      env.OPENCODE_CONFIG = path.join(dir, 'opencode.json');
+      writeVerifiedJson(env.OPENCODE_CONFIG, config);
+      // Inline configuration takes precedence over project configuration.
+      // Keep the key in the private file when passing the overlay in a shell command.
+      if (endpoint.hasKey) fs.writeFileSync(path.join(dir, 'api-key'), endpoint.apiKey, { mode: 0o600 });
+      const inline = structuredClone(config);
+      if (endpoint.hasKey) inline.provider[endpoint.providerId].options.apiKey = '{file:' + path.join(dir, 'api-key') + '}';
+      env.OPENCODE_CONFIG_CONTENT = JSON.stringify(inline);
+    } else if (agent === 'qwen') {
       env.QWEN_HOME = dir;
       env.AGENT_HUB_PROVIDER_KEY = endpoint.apiKey;
-      writeJson(path.join(dir, 'settings.json'), {
+      writeVerifiedJson(path.join(dir, 'settings.json'), {
         context: { autoCompactThreshold: limits.compactFraction },
         modelProviders: { openai: [{
           id: endpoint.modelId, baseUrl: endpoint.baseUrl, envKey: 'AGENT_HUB_PROVIDER_KEY',
           generationConfig: { contextWindowSize: limits.context, samplingParams: { max_tokens: limits.output } },
         }] },
-      }, 0o600);
+      });
     } else {
       env.CLINE_DIR = dir;
+      env.CLINE_DATA_DIR = path.join(dir, 'data');
       args.push('--provider', 'openai-compatible');
-      writeJson(path.join(dir, 'data', 'settings', 'providers.json'), {
+      env.CLINE_PROVIDER_SETTINGS_PATH = path.join(env.CLINE_DATA_DIR, 'settings', 'providers.json');
+      writeVerifiedJson(env.CLINE_PROVIDER_SETTINGS_PATH, {
+        version: 1,
+        lastUsedProvider: 'openai-compatible',
+        modes: {},
         providers: { 'openai-compatible': {
           settings: {
             provider: 'openai-compatible', baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey,
             model: endpoint.modelId, contextWindow: limits.input, maxTokens: limits.output,
           },
+          updatedAt: new Date().toISOString(),
           tokenSource: 'manual',
         } },
-      }, 0o600);
+      });
     }
   }
   return { env, args };
@@ -739,7 +807,7 @@ function register(app, wrap) {
     const p = customProviders().find((item) => item.id === req.params.id);
     const model = req.body?.model;
     if (!p?.models.includes(model)) throw notFound('model not found');
-    await prepareModelEndpoint(`${p.id}/${model}`, null, { configure: false, strict: false });
+    await prepareModelEndpoint(`${p.id}/${model}`);
     const context = contextFor(customProviders().find((provider) => provider.id === p.id) || p, model);
     res.json({ context, launchSettings: cliContextSettings(context), configured: configuredContext(p.id, model) });
   }));
@@ -844,7 +912,9 @@ async function fetchProviderModels(baseUrl, apiKey, timeoutMs = 15000) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!r.ok) throw new Error(`Provider /models returned HTTP ${r.status}`);
-  return parseProviderModelsPayload(await r.json());
+  const result = parseProviderModelsPayload(await r.json());
+  if (/llama\.cpp/i.test(r.headers.get('server') || '')) result.kind = 'llamacpp';
+  return result;
 }
 
 function customModelConfig(agent, model, context, { vision, reasoning } = {}) {
@@ -872,7 +942,7 @@ async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
     try {
       const live = await fetchProviderModels(p.baseUrl, p.apiKey, opts.timeoutMs || 5000);
       synced = true;
-      kind ||= live.kind;
+      kind = live.kind || kind;
       for (const m of p.models) {
         if (live.modelMeta[m]) {
           mergedMeta[m] = live.modelMeta[m];
@@ -937,6 +1007,15 @@ const observations = new Map();
 const verifying = new Map();
 const observationKey = (p, model) => JSON.stringify([p.id, p.baseUrl, p.apiKey || '', model]);
 
+function rememberObservation(key, runtime) {
+  const previous = observations.get(key);
+  runtime.lastVerifiedContext = previous?.effectiveContext || previous?.lastVerifiedContext;
+  observations.delete(key);
+  if (observations.size >= 256) observations.delete(observations.keys().next().value);
+  observations.set(key, runtime);
+  return runtime;
+}
+
 function configuredContext(provider, model) {
   const pi = readJson(PI_MODELS_FILE, {}).providers?.[provider]?.models?.find((entry) => entry.id === model);
   const oc = readJson(OPENCODE_FILE, {}).provider?.[provider]?.models?.[model]?.limit;
@@ -947,47 +1026,101 @@ function configuredContext(provider, model) {
 }
 
 function contextFor(p, model) {
-  return resolveContext(p, model, observations.get(observationKey(p, model)));
+  const runtime = observations.get(observationKey(p, model));
+  const provider = runtime?.modelMeta ? { ...p, modelMeta: { ...p.modelMeta, [model]: runtime.modelMeta[model] } } : p;
+  return resolveContext(provider, model, runtime);
 }
 
-async function prepareModelEndpoint(model, agent, { configure = true, strict = true } = {}) {
-  const initial = resolveModelEndpoint(model);
-  if (!initial?.isCustom) return initial;
-  let provider = customProviders().find((p) => p.id === initial.providerId);
-  if (!provider) return null;
+async function readProviderContext(provider, model) {
   if (provider.kind !== 'llamacpp') {
-    await applyCustomProvider(provider, [], { timeoutMs: 3000 });
-    provider = customProviders().find((p) => p.id === initial.providerId);
-    if (!provider) return null;
+    try {
+      const live = await fetchProviderModels(provider.baseUrl, provider.apiKey, 3000);
+      provider.kind = live.kind || provider.kind;
+      if (live.models.includes(model)) provider.modelMeta = { ...provider.modelMeta, [model]: live.modelMeta[model] || {} };
+    } catch { /* /props can still identify the runtime. */ }
   }
-  if (provider.kind === 'llamacpp') {
-    const key = observationKey(provider, initial.modelId);
+  const knownLlama = provider.kind === 'llamacpp';
+  let runtime = await verifyContext(provider, model, knownLlama ? {} : { autoload: false, timeoutMs: 3000 });
+  if (!knownLlama && runtime.kind === 'llamacpp' && !runtime.effectiveContext) {
+    runtime = await verifyContext(provider, model);
+  }
+  return { runtime, kind: provider.kind };
+}
+
+async function prepareModelEndpoint(model, agent, { dir } = {}) {
+  const endpoint = resolveModelEndpoint(model);
+  if (!endpoint) return null;
+  if (endpoint.isCustom) {
+    const provider = customProviders().find((p) => p.id === endpoint.providerId);
+    const key = observationKey(provider, endpoint.modelId);
+    const previous = observations.get(key);
     if (!verifying.has(key)) {
-      const pending = verifyContext(provider, initial.modelId).then((result) => {
-        const previous = observations.get(key);
-        if (!result.effectiveContext && previous) {
-          result.lastVerifiedContext = previous.effectiveContext || previous.lastVerifiedContext;
-        }
-        observations.delete(key);
-        if (observations.size >= 256) observations.delete(observations.keys().next().value);
-        observations.set(key, result);
-      }).finally(() => verifying.delete(key));
+      const probe = { ...provider, kind: previous?.kind || provider.kind };
+      const pending = readProviderContext(probe, endpoint.modelId)
+        .then(({ runtime, kind }) => {
+          runtime.kind ||= kind;
+          runtime.modelMeta = probe.modelMeta;
+          return rememberObservation(key, runtime);
+        }).finally(() => verifying.delete(key));
       verifying.set(key, pending);
     }
-    await verifying.get(key);
-    provider = customProviders().find((p) => p.id === initial.providerId);
-    if (!provider || provider.kind !== 'llamacpp' || key !== observationKey(provider, initial.modelId)) {
+    const runtime = await verifying.get(key);
+    const saved = customProviders().find((p) => p.id === endpoint.providerId);
+    if (!saved || key !== observationKey(saved, endpoint.modelId)) {
       throw new Error('Provider changed during context verification. Retry the selection.');
     }
-    const context = contextFor(provider, initial.modelId);
-    if (strict && !context.effectiveContext) {
-      throw new Error(`Could not verify llama.cpp context for ${initial.modelId}: ${context.error || 'missing runtime context'}`);
+    const resolved = { ...saved, kind: runtime.kind || saved.kind, modelMeta: runtime.modelMeta };
+    endpoint.context = resolveContext(resolved, endpoint.modelId, runtime);
+    endpoint.contextWindow = endpoint.context.cliContext;
+    endpoint.vision = !!resolved.modelMeta?.[endpoint.modelId]?.vision;
+    endpoint.reasoning = !!resolved.modelMeta?.[endpoint.modelId]?.reasoning;
+  } else {
+    const readRunning = () => ollamaFetch('/api/ps', {}, endpoint.ollamaBase).then((res) => res.json());
+    const findLoaded = (running) => running?.models?.find(({ name, model }) => [name, model].some((id) =>
+      id === endpoint.modelId || id === `${endpoint.modelId}:latest`));
+    const [info, running] = await Promise.all([
+      describeModel(endpoint.modelId, endpoint.ollamaBase).catch(() => null),
+      readRunning().catch(() => null),
+    ]);
+    let loaded = findLoaded(running);
+    let error = 'Ollama has no live context metadata for this model.';
+    // An empty generate request loads the selected local model without
+    // running inference, so /api/ps can report its effective context.
+    if (running && !loaded && info && !info.cloud && !info.caps.includes('embedding') && !/[-:]cloud$/.test(endpoint.modelId)) {
+      try {
+        const response = await ollamaFetch('/api/generate', {
+          method: 'POST', timeout: 30000, body: JSON.stringify({ model: endpoint.modelId, prompt: '', stream: false }),
+        }, endpoint.ollamaBase);
+        await response.json();
+        loaded = findLoaded(await readRunning());
+      } catch (err) {
+        error += ` ${err.message}`;
+      }
     }
+    const effectiveContext = tokenCount(loaded?.context_length);
+    const runtime = rememberObservation(observationKey({ id: PROVIDER_ID, baseUrl: endpoint.baseUrl }, endpoint.modelId), {
+      model: endpoint.modelId, baseUrl: endpoint.baseUrl, effectiveContext, checkedAt: Date.now(),
+      error: effectiveContext ? null : error,
+    });
+    endpoint.context = resolveContext({
+      baseUrl: endpoint.baseUrl,
+      contextWindow: serverCtx(),
+      modelMeta: { [endpoint.modelId]: { trainingContext: info?.ctxMax, contextWindow: info?.numCtx } },
+    }, endpoint.modelId, runtime);
+    endpoint.contextWindow = endpoint.context.cliContext;
+    endpoint.vision = info?.vision;
+    endpoint.reasoning = info?.thinking;
   }
-  if (configure && ['pi', 'opencode'].includes(agent)) {
-    await applyCustomProvider(provider, [agent], { sync: false });
+  if (agent === 'claude' && /(?:^|[./])claude-(?:\d|(?:opus|sonnet|haiku|fable)-\d)/i.test(endpoint.modelId)) {
+    const warning = 'Claude Code may use its built-in context window for recognized Claude model IDs. Verify the effective window in Claude Code.';
+    endpoint.context.warning = [endpoint.context.warning, warning].filter(Boolean).join(' ');
   }
-  return resolveModelEndpoint(model);
+  if (agent === 'cline') {
+    const warning = 'Cline can use a CLI-managed output limit even when the requested limit is saved.';
+    endpoint.context.warning = [endpoint.context.warning, warning].filter(Boolean).join(' ');
+  }
+  if (agent) endpoint.launch = { agent, ...contextLaunchSettings(agent, endpoint, dir) };
+  return endpoint;
 }
 
 function piCompactionSettings(context) {
@@ -1002,5 +1135,5 @@ module.exports = {
   buildCodexProviderToml, buildInteractiveCmd,
   parseNumCtx, parseCtx, parseSearch, parseTags, usage, effectiveCtx,
   extractProviderModelMeta, parseProviderModelsPayload, piCompactionForContext,
-  applyCustomProvider, prepareModelEndpoint, piCompactionSettings, contextLaunchSettings, shellEnv, customModelConfig,
+  applyCustomProvider, prepareModelEndpoint, piCompactionSettings, contextLaunchSettings, shellEnv, customModelConfig, contextWarningCommand,
 };
