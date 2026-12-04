@@ -8,12 +8,16 @@ function tokenCount(value) {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-function resolveContext(provider, model, observation, now = Date.now()) {
+// maxAge: how long a verified observation counts as current. Launches use the 5-minute default and re-verify after
+// that; the setup check screen passes a longer age to show the last saved check.
+function resolveContext(provider, model, observation, now = Date.now(), maxAge = CACHE_TTL) {
   const meta = Object.hasOwn(provider.modelMeta || {}, model) ? provider.modelMeta[model] ?? {} : {};
-  const override = Object.hasOwn(provider.contextOverrides || {}, model) ? provider.contextOverrides[model] : {};
-  const llama = provider.kind === 'llamacpp' || observation?.kind === 'llamacpp';
+  const override = Object.hasOwn(provider.contextOverrides || {}, model) ? provider.contextOverrides[model] ?? {} : {};
+  // llama.cpp's own listing reports the context across all slots, so it is never assumed for a request. llama-swap's
+  // listing reports the per-request window it discovered from /props, so it is a safe estimate until verified.
+  const llama = (provider.kind === 'llamacpp' || observation?.kind === 'llamacpp') && provider.router !== 'llamaswap';
   const cached = observation?.model === model && observation.baseUrl === provider.baseUrl ? observation : null;
-  const stale = cached?.effectiveContext && now - cached.checkedAt >= CACHE_TTL;
+  const stale = cached?.effectiveContext && now - cached.checkedAt >= maxAge;
   const effectiveContext = stale ? null : cached?.effectiveContext || null;
   const advertisedContext = tokenCount(meta.contextWindow);
   const overrideContext = tokenCount(override.contextWindow);
@@ -115,4 +119,4 @@ function cliContextSettings(ctx) {
   };
 }
 
-module.exports = { resolveContext, verifyContext, tokenCount, cliContextSettings };
+module.exports = { resolveContext, verifyContext, tokenCount, cliContextSettings, CACHE_TTL };

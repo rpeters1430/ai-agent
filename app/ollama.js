@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { isDeepStrictEqual } = require('node:util');
 const { notFound } = require('./errors');
-const { resolveContext, verifyContext, tokenCount, cliContextSettings } = require('./context');
+const { resolveContext, verifyContext, tokenCount, cliContextSettings, CACHE_TTL } = require('./context');
 
 const HOME = process.env.HOME || '/home/dev';
 const HUB_DIR = path.join(HOME, '.agent-hub');
@@ -15,6 +15,9 @@ const PI_DIR = process.env.PI_CODING_AGENT_DIR || path.join(HOME, '.pi', 'agent'
 const PI_MODELS_FILE = path.join(PI_DIR, 'models.json');
 const PI_SETTINGS_FILE = path.join(PI_DIR, 'settings.json');
 const CODEX_CONFIG_FILE = path.join(HOME, '.codex', 'config.toml');
+// Last verified server context per model, so the setup check and Apply can use it without reloading the model.
+const CHECKS_FILE = path.join(HUB_DIR, 'context-checks.json');
+const CHECK_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 const PROVIDER_ID = 'ollama';
 const CODEX_PROVIDER_ID = 'ollama-hub'; // Codex 0.171 reserves "ollama" as a built-in provider ID
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*(:[A-Za-z0-9._-]+)?$/;
@@ -119,6 +122,64 @@ async function listModels() {
 // Context the agent should assume: what Ollama will actually allocate.
 const serverCtx = () => Number(settings().ollama?.serverCtx) || DEFAULT_OLLAMA_CTX;
 const effectiveCtx = (m) => m.numCtx || serverCtx();
+const ollamaOverrides = () => settings().ollama?.contextOverrides || {};
+
+// The provider shape resolveContext() expects, for one Ollama model. num_ctx on the model is what Ollama advertises;
+// models without it get the server default (OLLAMA_CONTEXT_LENGTH or Ollama's own default), detected when possible.
+function ollamaContextProvider(baseUrl, model, info) {
+  return {
+    baseUrl,
+    contextWindow: serverCtx(),
+    modelMeta: { [model]: { trainingContext: info?.ctxMax, contextWindow: info?.numCtx } },
+    contextOverrides: ollamaOverrides(),
+  };
+}
+
+const findLoadedModel = (running, id) => running?.models?.find(({ name, model }) => [name, model].some((x) =>
+  x === id || x === `${id}:latest`));
+
+// ------------------------------------------------------- saved checks ----
+function loadChecks() {
+  try { return readJson(CHECKS_FILE, {}); } catch { return {}; }
+}
+function lastCheck(key, baseUrl, now = Date.now()) {
+  const c = loadChecks()[key];
+  return c && c.baseUrl === baseUrl && c.effectiveContext && now - c.checkedAt < CHECK_MAX_AGE ? c : null;
+}
+// Only successful checks are saved, so a failed check never hides the last good value.
+function persistCheck(key, baseUrl, runtime) {
+  if (!tokenCount(runtime?.effectiveContext)) return;
+  const all = loadChecks();
+  const prev = all[key];
+  if (prev?.baseUrl === baseUrl && prev.effectiveContext === runtime.effectiveContext && runtime.checkedAt - prev.checkedAt < 60 * 60 * 1000) return;
+  all[key] = {
+    baseUrl, effectiveContext: runtime.effectiveContext, checkedAt: runtime.checkedAt || Date.now(),
+    ...(runtime.kind ? { kind: runtime.kind } : {}),
+    ...(runtime.parallelSlots ? { parallelSlots: runtime.parallelSlots } : {}),
+    ...(runtime.serverBuild ? { serverBuild: runtime.serverBuild } : {}),
+  };
+  try {
+    fs.mkdirSync(HUB_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(CHECKS_FILE + '.tmp', JSON.stringify(all, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(CHECKS_FILE + '.tmp', CHECKS_FILE);
+  } catch { /* a missing cache only means the next check reloads the model */ }
+}
+
+// Ollama does not report OLLAMA_CONTEXT_LENGTH, but a model without num_ctx that Agent Hub loaded itself runs with
+// exactly the server default (unless the model's own maximum capped it), so remember that as the server default.
+function learnServerDefault(effective, info, model) {
+  if (!effective || !info || info.numCtx || (info.ctxMax && effective >= info.ctxMax)) return;
+  const s = settings();
+  if (s.ollama?.serverCtx === effective && s.ollama?.serverCtxSource?.kind === 'detected') return;
+  saveSettings({ ollama: { ...(s.ollama || {}), serverCtx: effective, serverCtxSource: { kind: 'detected', model, at: Date.now() } } });
+}
+
+// Limits written into saved CLI configs: the verified context when known, else the old estimate.
+function savedLimits(agent, m) {
+  if (m.context) return cliContextSettings(m.context)[agent];
+  const c = effectiveCtx(m);
+  return { context: c, output: Math.min(8192, Math.floor(c / 2)) };
+}
 
 // ----------------------------------------------------------- configure ----
 function applied() {
@@ -169,25 +230,31 @@ const opencodeProvider = (base, models) => ({
   npm: '@ai-sdk/openai-compatible',
   name: 'Ollama',
   options: { baseURL: `${base}/v1` },
-  models: Object.fromEntries(models.map((m) => [m.name, {
-    name: `${m.name}${m.params ? ` (${m.params})` : ''}`,
-    tool_call: m.tools !== false,
-    reasoning: !!m.thinking,
-    limit: { context: effectiveCtx(m), output: Math.min(8192, Math.floor(effectiveCtx(m) / 2)) },
-  }])),
+  models: Object.fromEntries(models.map((m) => {
+    const l = savedLimits('opencode', m);
+    return [m.name, {
+      name: `${m.name}${m.params ? ` (${m.params})` : ''}`,
+      tool_call: m.tools !== false,
+      reasoning: !!m.thinking,
+      limit: { context: l.context, output: l.output, ...(l.input ? { input: l.input } : {}) },
+    }];
+  })),
 });
 const piProvider = (base, models) => ({
   baseUrl: `${base}/v1`,
   api: 'openai-completions',
   apiKey: 'ollama',
-  models: models.map((m) => ({
-    id: m.name,
-    name: `${m.name}${m.params ? ` (${m.params})` : ''}`,
-    reasoning: !!m.thinking,
-    input: m.vision ? ['text', 'image'] : ['text'],
-    contextWindow: effectiveCtx(m),
-    maxTokens: Math.min(8192, Math.floor(effectiveCtx(m) / 2)),
-  })),
+  models: models.map((m) => {
+    const l = savedLimits('pi', m);
+    return {
+      id: m.name,
+      name: `${m.name}${m.params ? ` (${m.params})` : ''}`,
+      reasoning: !!m.thinking,
+      input: m.vision ? ['text', 'image'] : ['text'],
+      contextWindow: l.context,
+      maxTokens: l.output,
+    };
+  }),
 });
 
 function buildCodexProviderToml(base, opts = {}) {
@@ -256,7 +323,7 @@ function configurePi(base, models, def) {
   const prov = piProvider(base, models);
   cfg.providers[PROVIDER_ID] = prov;
   writeJson(PI_MODELS_FILE, cfg);
-  syncPiCompaction(PROVIDER_ID, prov.models);
+  syncPiCompaction(PROVIDER_ID, prov.models.map((pm, i) => ({ ...pm, context: models[i].context })));
   const s = readJson(PI_SETTINGS_FILE, {});
   if (def) { s.defaultProvider = PROVIDER_ID; s.defaultModel = def; writeJson(PI_SETTINGS_FILE, s); }
   else if (s.defaultProvider === PROVIDER_ID && !models.some((m) => m.name === s.defaultModel)) {
@@ -599,6 +666,36 @@ function parseTags(html, name) {
   return tags;
 }
 
+const VARIANT_SIZES = [8192, 16384, 32768, 65536, 131072, 262144];
+
+// Writes the chosen Ollama models into the targeted CLIs' configs, with each model's verified context. A model with
+// no saved or live check is loaded once to read the context Ollama really allocates.
+async function applyOllama(names, targets, def = '') {
+  const base = ollamaUrl();
+  if (!base) throw new Error('Set the Ollama URL first');
+  const all = await listModels();
+  const chosen = all.filter((m) => names.includes(m.name));
+  const contexts = {};
+  if (targets.some((t) => t === 'opencode' || t === 'pi')) {
+    const running = await ollamaFetch('/api/ps').then((r) => r.json()).catch(() => null);
+    for (const m of chosen) { // one at a time: each check can load a model on the Ollama PC
+      let peek = await peekModelContext(m.name, { info: m, running }).catch(() => null);
+      if (peek && peek.source === 'none' && !m.cloud && !m.caps?.includes('embedding')) {
+        const ep = await prepareModelEndpoint(m.name).catch(() => null);
+        if (ep?.context) peek = { context: ep.context };
+      }
+      if (peek?.context) { m.context = peek.context; contexts[m.name] = peek.context; }
+    }
+  }
+  if (targets.includes('opencode')) configureOpenCode(base, chosen, def);
+  if (targets.includes('pi')) configurePi(base, chosen, def);
+  if (targets.includes('codex')) configureCodex(base, chosen, def);
+  if (targets.includes('cline')) configureScopedCli('cline', chosen, def);
+  if (targets.includes('claude')) configureScopedCli('claude', chosen, def);
+  if (targets.includes('qwen')) configureScopedCli('qwen', chosen, def);
+  return { contexts };
+}
+
 // --------------------------------------------------------------- routes ----
 function register(app, wrap) {
   app.get('/api/ollama/catalog', wrap(async (req, res) => {
@@ -630,7 +727,8 @@ function register(app, wrap) {
     const url = ollamaUrl();
     const out = {
       url, connected: false, applied: applied(), pulls: Object.fromEntries(pulls),
-      serverCtx: serverCtx(), clis: OLLAMA_CLIS, unsupportedClis: UNSUPPORTED_OLLAMA_CLIS,
+      serverCtx: serverCtx(), serverCtxSource: settings().ollama?.serverCtxSource || null,
+      clis: OLLAMA_CLIS, unsupportedClis: UNSUPPORTED_OLLAMA_CLIS,
     };
     if (!url) return res.json(out);
     try {
@@ -641,6 +739,12 @@ function register(app, wrap) {
       ]);
       out.version = ver.version;
       out.models = models;
+      // The context each model really gets (verified, saved check, or estimate), without loading anything.
+      for (const m of models) {
+        if (m.error) continue;
+        const peek = await peekModelContext(m.name, { info: m, running: ps }).catch(() => null);
+        if (peek) m.ctx = { value: peek.context.cliContext, server: peek.context.effectiveContext, verified: peek.context.verification === 'verified', source: peek.source };
+      }
       out.running = (ps.models || []).map((m) => ({
         name: m.name, size: m.size, vram: m.size_vram || 0, contextLength: m.context_length || null,
       }));
@@ -673,34 +777,25 @@ function register(app, wrap) {
   app.post('/api/ollama/server-ctx', wrap(async (req, res) => {
     const n = Number(req.body?.serverCtx);
     if (!Number.isInteger(n) || n < 2048 || n > 1048576) throw new Error('context must be 2048–1048576');
-    saveSettings({ ollama: { ...(settings().ollama || {}), serverCtx: n } });
+    saveSettings({ ollama: { ...(settings().ollama || {}), serverCtx: n, serverCtxSource: { kind: 'manual', at: Date.now() } } });
     res.json({ ok: true });
   }));
 
   app.post('/api/ollama/apply', wrap(async (req, res) => {
-    const base = ollamaUrl();
-    if (!base) throw new Error('Set the Ollama URL first');
     const names = (req.body?.models || []).map(String);
     const targets = (req.body?.targets || []).filter((t) => OLLAMA_CLI_KEYS.includes(t));
     const def = req.body?.default ? String(req.body.default) : '';
     if (!targets.length) throw new Error('Pick at least one CLI target');
     if (names.some((n) => !MODEL_RE.test(n)) || (def && !names.includes(def))) throw new Error('invalid model selection');
-    const all = await listModels();
-    const chosen = all.filter((m) => names.includes(m.name));
-    if (targets.includes('opencode')) configureOpenCode(base, chosen, def);
-    if (targets.includes('pi')) configurePi(base, chosen, def);
-    if (targets.includes('codex')) configureCodex(base, chosen, def);
-    if (targets.includes('cline')) configureScopedCli('cline', chosen, def);
-    if (targets.includes('claude')) configureScopedCli('claude', chosen, def);
-    if (targets.includes('qwen')) configureScopedCli('qwen', chosen, def);
-    res.json({ ok: true, applied: applied() });
+    const { contexts } = await applyOllama(names, targets, def);
+    res.json({ ok: true, applied: applied(), contexts });
   }));
 
   // Copy a model with a bigger num_ctx so agents get enough context for tool calls.
   app.post('/api/ollama/variant', wrap(async (req, res) => {
     const from = String(req.body?.model || '');
     const ctx = Number(req.body?.num_ctx || 32768);
-    if (!MODEL_RE.test(from) || ![8192, 16384, 32768, 65536, 131072].includes(ctx)) throw new Error('invalid request');
+    if (!MODEL_RE.test(from) || !VARIANT_SIZES.includes(ctx)) throw new Error('invalid request');
     const [repo, tag = 'latest'] = from.split(':');
     const name = `${repo}:${tag.replace(/-ctx\d+k$/, '')}-ctx${ctx / 1024}k`;
     const r = await ollamaFetch('/api/create', { method: 'POST', body: JSON.stringify({ model: name, from, parameters: { num_ctx: ctx }, stream: false }), timeout: 5 * 60 * 1000 });
@@ -740,8 +835,8 @@ function register(app, wrap) {
     if (!apiKey || apiKey.includes('••••')) {
       apiKey = customProviders().find((p) => p.id === id)?.apiKey || '';
     }
-    const { models, modelMeta, kind } = await fetchProviderModels(baseUrl, apiKey);
-    res.json({ ok: true, models, modelMeta, kind });
+    const { models, modelMeta, kind, router } = await fetchProviderModels(baseUrl, apiKey);
+    res.json({ ok: true, models, modelMeta, kind, router });
   }));
 
   app.post('/api/providers', wrap(async (req, res) => {
@@ -769,7 +864,9 @@ function register(app, wrap) {
     }
     const entry = {
       id, name, baseUrl, apiKey, contextWindow: ctxLen, models: uniqueModels,
-      kind: b.kind === 'llamacpp' || (b.kind === undefined && prev?.kind === 'llamacpp') ? 'llamacpp' : 'openai',
+      // The form's "llama-swap" type is llama.cpp behind a llama-swap router.
+      kind: b.kind === 'llamacpp' || b.kind === 'llamaswap' || (b.kind === undefined && prev?.kind === 'llamacpp') ? 'llamacpp' : 'openai',
+      router: b.kind === 'llamaswap' || (b.kind === undefined && prev?.router === 'llamaswap') ? 'llamaswap' : null,
       contextOverrides: Object.fromEntries(uniqueModels.flatMap((model) => {
         const raw = b.contextOverrides ?? prev?.contextOverrides ?? {};
         const value = Object.hasOwn(raw, model) ? raw[model] : null;
@@ -847,12 +944,19 @@ function parsePositiveCtx(val) {
   return Number.isInteger(n) && n >= 1024 && n <= 2097152 ? n : null;
 }
 
+// llama-swap copies each model's config metadata into /v1/models under meta.llamaswap (and adds its own keys there).
+const isLlamaSwapEntry = (raw) => (!!raw?.meta?.llamaswap && typeof raw.meta.llamaswap === 'object') || /^llama-?swap$/i.test(raw?.owned_by || '');
+
 function extractProviderModelMeta(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const id = String(raw.id || raw.name || '').trim();
   if (!id || !MODEL_RE.test(id)) return null;
   const llama = raw.owned_by === 'llamacpp';
-  const candidates = llama ? [raw.meta?.n_ctx] : [
+  // llama-swap: top-level context_window/context_length is what it discovered from the upstream /props
+  // (default_generation_settings.n_ctx: the window ONE request gets). meta.n_ctx is the total across all parallel
+  // slots, so it is never used. meta.llamaswap.context_window is the user's own config value, a last resort.
+  const swap = isLlamaSwapEntry(raw);
+  const candidates = swap ? [raw.context_window, raw.context_length, raw.meta?.llamaswap?.context_window] : llama ? [raw.meta?.n_ctx] : [
     raw.context_window,
     raw.context_length,
     raw.max_model_len,
@@ -872,7 +976,7 @@ function extractProviderModelMeta(raw) {
   const reasoning = Boolean(raw.capabilities?.reasoning || raw.capabilities?.thinking);
   const meta = {};
   if (contextWindow) meta.contextWindow = contextWindow;
-  const trainingContext = parsePositiveCtx(raw.meta?.n_ctx_train ?? (llama ? raw.context_length : null));
+  const trainingContext = parsePositiveCtx(raw.meta?.n_ctx_train ?? (llama && !swap ? raw.context_length : null));
   if (trainingContext) meta.trainingContext = trainingContext;
   if (vision) meta.vision = true;
   if (reasoning) meta.reasoning = true;
@@ -891,6 +995,9 @@ function parseProviderModelsPayload(body) {
   }
   const result = { models: [...new Set(ids)].sort(), modelMeta };
   if (raw.some((item) => item?.owned_by === 'llamacpp')) result.kind = 'llamacpp';
+  // llama-swap in front of llama-server answers /props?model=…&autoload=… like llama.cpp's router mode.
+  if (raw.some(isLlamaSwapEntry)) { result.kind = 'llamacpp'; result.router = 'llamaswap'; }
+  else if (raw.length) result.router = null;
   return result;
 }
 
@@ -943,11 +1050,13 @@ async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
   const savedMeta = sanitizeModelMeta(p.modelMeta);
   const mergedMeta = { ...savedMeta };
   let kind = p.kind;
+  let router = p.router;
   if (opts.sync !== false) {
     try {
       const live = await fetchProviderModels(p.baseUrl, p.apiKey, opts.timeoutMs || 5000);
       synced = true;
       kind = live.kind || kind;
+      if (live.router !== undefined) router = live.router;
       for (const m of p.models) {
         if (live.modelMeta[m]) {
           mergedMeta[m] = live.modelMeta[m];
@@ -966,18 +1075,19 @@ async function applyCustomProvider(p, targets = ['opencode', 'pi'], opts = {}) {
   const updatedProvider = {
     ...p,
     ...(kind ? { kind } : {}),
+    ...(router !== undefined ? { router } : {}),
     ...(Object.keys(cleanMeta).length ? { modelMeta: cleanMeta } : {}),
   };
   if (!Object.keys(cleanMeta).length) delete updatedProvider.modelMeta;
   if (synced) {
     const list = customProviders();
     const next = list.map((x) => (x.id === p.id && x.baseUrl === p.baseUrl && x.apiKey === p.apiKey
-      ? { ...x, ...(kind ? { kind } : {}), modelMeta: cleanMeta } : x));
+      ? { ...x, ...(kind ? { kind } : {}), ...(router !== undefined ? { router } : {}), modelMeta: cleanMeta } : x));
     saveSettings({ customProviders: next });
   }
 
   const resolved = p.models.map((id) => ({
-    id, meta: cleanMeta[id], context: contextFor(updatedProvider, id),
+    id, meta: cleanMeta[id], context: bestContext(updatedProvider, id),
   }));
 
   if (targets.includes('opencode')) {
@@ -1036,11 +1146,88 @@ function contextFor(p, model) {
   return resolveContext(provider, model, runtime);
 }
 
+// Like contextFor, but falls back to the last saved check (up to CHECK_MAX_AGE) instead of an estimate.
+// For saved configs and the check screen only: launches always re-verify.
+function bestContext(p, model) {
+  const ctx = contextFor(p, model);
+  if (ctx.verification === 'verified') return ctx;
+  const last = lastCheck(`${p.id}/${model}`, p.baseUrl);
+  if (!last) return ctx;
+  return resolveContext({ ...p, kind: last.kind || p.kind }, model, { ...last, model }, Date.now(), CHECK_MAX_AGE);
+}
+
+// The context a model would get right now, without loading it. source says where the server value came from:
+// 'loaded' (Ollama has it in memory: /api/ps), 'live' (checked in the last few minutes), 'last-check' (saved check),
+// or 'none' (nothing verified: the context is an estimate).
+async function peekModelContext(model, { info, running } = {}) {
+  const ep = resolveModelEndpoint(model);
+  if (!ep) return null;
+  if (ep.isCustom) {
+    const p = customProviders().find((x) => x.id === ep.providerId);
+    const live = contextFor(p, ep.modelId);
+    if (live.verification === 'verified') return { endpoint: ep, context: live, source: 'live' };
+    // llama.cpp (and llama-swap) answer /props?autoload=false only for a model already in memory, without loading
+    // or swapping anything, so a running model is verified for free.
+    if (p.kind === 'llamacpp') {
+      const runtime = await verifyContext(p, ep.modelId, { autoload: false, timeoutMs: 2500 }).catch(() => null);
+      if (runtime?.effectiveContext) {
+        runtime.kind ||= 'llamacpp';
+        runtime.router = p.router;
+        persistCheck(`${p.id}/${ep.modelId}`, p.baseUrl, runtime);
+        rememberObservation(observationKey(p, ep.modelId), runtime);
+        return { endpoint: ep, context: contextFor(p, ep.modelId), source: 'loaded' };
+      }
+    }
+    const ctx = bestContext(p, ep.modelId);
+    return { endpoint: ep, context: ctx, source: ctx.verification === 'verified' ? 'last-check' : 'none' };
+  }
+  if (info === undefined) info = await describeModel(ep.modelId, ep.ollamaBase).catch(() => null);
+  if (running === undefined) running = await ollamaFetch('/api/ps', {}, ep.ollamaBase).then((r) => r.json()).catch(() => null);
+  const key = `${PROVIDER_ID}/${ep.modelId}`;
+  const prov = ollamaContextProvider(ep.baseUrl, ep.modelId, info);
+  const loaded = tokenCount(findLoadedModel(running, ep.modelId)?.context_length);
+  let obs = null, source = 'none', maxAge;
+  if (loaded) {
+    obs = { model: ep.modelId, baseUrl: ep.baseUrl, effectiveContext: loaded, checkedAt: Date.now() };
+    source = 'loaded';
+    persistCheck(key, ep.baseUrl, obs);
+  } else {
+    const mem = observations.get(observationKey({ id: PROVIDER_ID, baseUrl: ep.baseUrl }, ep.modelId));
+    const last = lastCheck(key, ep.baseUrl);
+    if (mem?.effectiveContext && Date.now() - mem.checkedAt < CACHE_TTL) { obs = mem; source = 'live'; }
+    else if (last) { obs = { ...last, model: ep.modelId }; source = 'last-check'; maxAge = CHECK_MAX_AGE; }
+  }
+  return { endpoint: ep, context: resolveContext(prov, ep.modelId, obs, Date.now(), maxAge), source, info };
+}
+
+// Per-model limits set on the check screen. contextWindow can only lower the window: a verified server context
+// always caps it. Pass nulls to go back to following the server.
+function setContextOverride(model, { contextWindow, maxOutputTokens } = {}) {
+  const ep = resolveModelEndpoint(model);
+  if (!ep) throw notFound('model not found');
+  const limits = { contextWindow: parsePositiveCtx(contextWindow), maxOutputTokens: tokenCount(maxOutputTokens) };
+  const keep = limits.contextWindow || limits.maxOutputTokens;
+  const merge = (prev = {}) => {
+    const next = { ...prev };
+    delete next[ep.modelId];
+    if (keep) next[ep.modelId] = { ...(prev[ep.modelId]?.overheadTokens ? { overheadTokens: prev[ep.modelId].overheadTokens } : {}), ...limits };
+    return next;
+  };
+  if (ep.isCustom) {
+    saveSettings({ customProviders: customProviders().map((p) => (p.id === ep.providerId ? { ...p, contextOverrides: merge(p.contextOverrides) } : p)) });
+  } else {
+    const s = settings();
+    saveSettings({ ollama: { ...(s.ollama || {}), contextOverrides: merge(s.ollama?.contextOverrides) } });
+  }
+}
+
 async function readProviderContext(provider, model) {
-  if (provider.kind !== 'llamacpp') {
+  // router undefined = never detected (providers saved before llama-swap detection): read /v1/models once.
+  if (provider.kind !== 'llamacpp' || provider.router === undefined) {
     try {
       const live = await fetchProviderModels(provider.baseUrl, provider.apiKey, 3000);
       provider.kind = live.kind || provider.kind;
+      if (live.router !== undefined) provider.router = live.router;
       if (live.models.includes(model)) provider.modelMeta = { ...provider.modelMeta, [model]: live.modelMeta[model] || {} };
     } catch { /* /props can still identify the runtime. */ }
   }
@@ -1049,7 +1236,15 @@ async function readProviderContext(provider, model) {
   if (!knownLlama && runtime.kind === 'llamacpp' && !runtime.effectiveContext) {
     runtime = await verifyContext(provider, model);
   }
-  return { runtime, kind: provider.kind };
+  return { runtime, kind: provider.kind, router: provider.router };
+}
+
+// Saves server type details found while verifying, so later reads skip the detection.
+function rememberProviderType(id, kind, router) {
+  const list = customProviders();
+  const p = list.find((x) => x.id === id);
+  if (!p || ((!kind || p.kind === kind) && (router === undefined || p.router === router))) return;
+  saveSettings({ customProviders: list.map((x) => (x.id === id ? { ...x, ...(kind ? { kind } : {}), ...(router !== undefined ? { router } : {}) } : x)) });
 }
 
 async function prepareModelEndpoint(model, agent, { dir } = {}) {
@@ -1062,9 +1257,12 @@ async function prepareModelEndpoint(model, agent, { dir } = {}) {
     if (!verifying.has(key)) {
       const probe = { ...provider, kind: previous?.kind || provider.kind };
       const pending = readProviderContext(probe, endpoint.modelId)
-        .then(({ runtime, kind }) => {
+        .then(({ runtime, kind, router }) => {
           runtime.kind ||= kind;
+          runtime.router = router;
           runtime.modelMeta = probe.modelMeta;
+          rememberProviderType(provider.id, runtime.kind, router);
+          persistCheck(`${provider.id}/${endpoint.modelId}`, provider.baseUrl, runtime);
           return rememberObservation(key, runtime);
         }).finally(() => verifying.delete(key));
       verifying.set(key, pending);
@@ -1074,15 +1272,15 @@ async function prepareModelEndpoint(model, agent, { dir } = {}) {
     if (!saved || key !== observationKey(saved, endpoint.modelId)) {
       throw new Error('Provider changed during context verification. Retry the selection.');
     }
-    const resolved = { ...saved, kind: runtime.kind || saved.kind, modelMeta: runtime.modelMeta };
+    const resolved = { ...saved, kind: runtime.kind || saved.kind, router: runtime.router !== undefined ? runtime.router : saved.router, modelMeta: runtime.modelMeta };
     endpoint.context = resolveContext(resolved, endpoint.modelId, runtime);
     endpoint.contextWindow = endpoint.context.cliContext;
     endpoint.vision = !!resolved.modelMeta?.[endpoint.modelId]?.vision;
     endpoint.reasoning = !!resolved.modelMeta?.[endpoint.modelId]?.reasoning;
   } else {
     const readRunning = () => ollamaFetch('/api/ps', {}, endpoint.ollamaBase).then((res) => res.json());
-    const findLoaded = (running) => running?.models?.find(({ name, model }) => [name, model].some((id) =>
-      id === endpoint.modelId || id === `${endpoint.modelId}:latest`));
+    const findLoaded = (running) => findLoadedModel(running, endpoint.modelId);
+    let loadedByHub = false;
     const [info, running] = await Promise.all([
       describeModel(endpoint.modelId, endpoint.ollamaBase).catch(() => null),
       readRunning().catch(() => null),
@@ -1098,6 +1296,7 @@ async function prepareModelEndpoint(model, agent, { dir } = {}) {
         }, endpoint.ollamaBase);
         await response.json();
         loaded = findLoaded(await readRunning());
+        loadedByHub = !!loaded;
       } catch (err) {
         error += ` ${err.message}`;
       }
@@ -1107,11 +1306,9 @@ async function prepareModelEndpoint(model, agent, { dir } = {}) {
       model: endpoint.modelId, baseUrl: endpoint.baseUrl, effectiveContext, checkedAt: Date.now(),
       error: effectiveContext ? null : error,
     });
-    endpoint.context = resolveContext({
-      baseUrl: endpoint.baseUrl,
-      contextWindow: serverCtx(),
-      modelMeta: { [endpoint.modelId]: { trainingContext: info?.ctxMax, contextWindow: info?.numCtx } },
-    }, endpoint.modelId, runtime);
+    persistCheck(`${PROVIDER_ID}/${endpoint.modelId}`, endpoint.baseUrl, runtime);
+    if (loadedByHub) learnServerDefault(effectiveContext, info, endpoint.modelId);
+    endpoint.context = resolveContext(ollamaContextProvider(endpoint.baseUrl, endpoint.modelId, info), endpoint.modelId, runtime);
     endpoint.contextWindow = endpoint.context.cliContext;
     endpoint.vision = info?.vision;
     endpoint.reasoning = info?.thinking;
@@ -1141,4 +1338,6 @@ module.exports = {
   parseNumCtx, parseCtx, parseSearch, parseTags, usage, effectiveCtx,
   extractProviderModelMeta, parseProviderModelsPayload, piCompactionForContext,
   applyCustomProvider, prepareModelEndpoint, piCompactionSettings, contextLaunchSettings, shellEnv, customModelConfig, contextWarningCommand,
+  applyOllama, peekModelContext, setContextOverride, configuredContext, customProviders, listModels, ollamaFetch,
+  serverCtx, settings, VARIANT_SIZES,
 };

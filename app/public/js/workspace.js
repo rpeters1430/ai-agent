@@ -200,6 +200,7 @@ async function loadSessions() {
         h('span', { class: 'name' }, s.label || s.name),
         h('span', { class: 'meta' }, s.repo ? `${s.repo}${s.wt ? ' / ' + s.wt : ''}` : '~'),
         h('span', { class: 'spacer' }),
+        open.has(s.name) ? h('span', { class: 'badge ok', title: 'Open in a tab in this browser' }, 'open') : null,
         isActive ? h('span', { class: 'badge live', title: 'Recent terminal output' }, 'active')
           : isQuiet ? h('span', { class: 'badge warn', title: `No output for ${Math.floor(idleSec / 60)}m` }, `quiet ${Math.floor(idleSec / 60)}m`) : null,
         s.attached ? h('span', { class: 'badge', title: 'Browser tabs viewing this session' }, `${s.attached} viewing`) : null,
@@ -208,6 +209,7 @@ async function loadSessions() {
           if (!(await m3Confirm('Kill session', `Stop "${s.label || s.name}"? The running agent will be terminated.`, { okLabel: 'Kill session', danger: true }))) return;
           await api('DELETE', `/api/sessions/${encodeURIComponent(s.name)}`); closeTab(s.name); loadSessions();
         } }, '✕')),
+      s.created ? h('div', { class: 'meta' }, `started ${sinceText(now - s.created)}${idleSec !== null && !isActive ? ` · last output ${sinceText(idleSec * 1000)}` : ''}`) : null,
       s.context?.cli && h('div', { class: 'meta' }, [
         s.context.serverWindow && `Server ${s.context.serverWindow.toLocaleString()}`,
         s.context.cli.context && `CLI window ${s.context.cli.context.toLocaleString()}`,
@@ -220,5 +222,9 @@ async function loadSessions() {
   if (liveKey !== lastLiveKey) { lastLiveKey = liveKey; renderLocal(); }
 }
 let lastLiveKey = null;
+const sinceText = (ms) => {
+  const m = Math.floor(ms / 60000);
+  return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m / 60)}h ${m % 60}m ago` : `${Math.floor(m / 1440)}d ago`;
+};
 
 export { status, localRepos, sessions, open, loadStatus, loadLocal, keepOpen, renderLocal, loadGh, renderGh, loadSessions };

@@ -179,7 +179,7 @@ function wireFeatureEvents() {
     $('#providerDiscoverMsg').textContent = 'Querying /models…';
     const r = await api('POST', '/api/providers/discover', { id: f.id.value, baseUrl: f.baseUrl.value, apiKey: f.apiKey.value });
     f.models.value = (r.models || []).join('\n');
-    if (r.kind === 'llamacpp') f.kind.value = r.kind;
+    if (r.kind === 'llamacpp') f.kind.value = r.router === 'llamaswap' ? 'llamaswap' : r.kind;
     const meta = r.modelMeta || {};
     f.dataset.modelMeta = JSON.stringify(meta);
     f.dataset.metadataUrl = f.baseUrl.value;

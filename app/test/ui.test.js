@@ -123,6 +123,11 @@ test('UI: sign in, every pane, main dialogs, repo tools, Shell in a repo with a 
   await page.locator('#previewBtn').click();
   await page.locator('#previewDlg[open]').waitFor();
   await closeDialog('#previewDlg', '#previewClose');
+  // Models pane: the context & compatibility check opens (no model servers configured here) and closes.
+  await showPane('ollama');
+  await click('#openModelCheck');
+  await page.locator('#modelCheckDlg[open]', { hasText: 'No local models yet' }).waitFor();
+  await closeDialog('#modelCheckDlg', '#mcClose');
 
   // System pane: API keys dialog lists the known keys.
   await showPane('system');

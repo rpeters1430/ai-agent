@@ -14,6 +14,7 @@ const automations = require('./automations');
 const tools = require('./tools');
 const notify = require('./notify');
 const modeltest = require('./modeltest');
+const modelcheck = require('./modelcheck');
 const envstore = require('./envstore');
 const workspaceMod = require('./workspace');
 const preview = require('./preview');
@@ -500,6 +501,7 @@ app.delete('/api/repos/:name', wrap(async (req, res) => {
 
 ollama.register(app, wrap);
 modeltest.register(app, wrap, {});
+modelcheck.register(app, wrap);
 envstore.register(app, wrap, { repoDir });
 workspaceMod.register(app, wrap, {
   run, targetDir, repoDir, wtDir, WT_ROOT, WORKSPACE, branchSlug, tmuxName, tmuxSessions,
@@ -625,6 +627,17 @@ app.delete('/api/sessions/:name', wrap(async (req, res) => {
   res.json({ ok: r.ok });
 }));
 
+// Plain text of a session's screen plus scrollback, for reading and copying where terminal selection is awkward
+// (phones, tmux mouse mode). -J joins lines tmux wrapped; trailing blank lines are dropped.
+app.get('/api/sessions/:name/text', wrap(async (req, res) => {
+  const name = String(req.params.name || '');
+  if (!SAFE_NAME.test(name)) throw new Error('invalid session');
+  const lines = Math.max(100, Math.min(20000, Math.floor(Number(req.query.lines)) || 3000));
+  const r = await run('tmux', ['capture-pane', '-p', '-J', '-S', `-${lines}`, '-t', `=${name}:`]);
+  if (!r.ok) throw notFound('session not found');
+  res.json({ text: r.stdout.replace(/\s+$/, '') });
+}));
+
 // static
 app.use('/vendor/xterm', express.static(path.join(__dirname, 'node_modules/@xterm/xterm')));
 app.use('/vendor/addon-fit', express.static(path.join(__dirname, 'node_modules/@xterm/addon-fit')));
@@ -669,15 +682,45 @@ wss.on('connection', async (ws, url) => {
   const term = pty.spawn('tmux', ['attach-session', '-t', `=${name}`], {
     name: 'xterm-256color', cols, rows, cwd: HOME, env: { ...process.env, TERM: 'xterm-256color' },
   });
-  term.onData((d) => { if (ws.readyState === 1) ws.send(d); });
+  // Flow control: the pty is paused while the browser is still rendering earlier output (it sends pause/resume)
+  // or while the socket has too much unsent data (slow network). tmux then holds the output instead of flooding
+  // the browser, which is what made the terminal lag or freeze during heavy TUI redraws.
+  let clientPaused = false, netPaused = false, netTimer = null, closed = false;
+  const syncPause = () => { try { if (clientPaused || netPaused) term.pause(); else term.resume(); } catch {} };
+  const watchNet = () => {
+    netTimer = null;
+    if (closed) return;
+    if (ws.bufferedAmount < WS_LOW_WATER) { netPaused = false; syncPause(); } else netTimer = setTimeout(watchNet, 50);
+  };
+  term.onData((d) => {
+    if (ws.readyState !== 1) return;
+    ws.send(d);
+    if (!netPaused && ws.bufferedAmount > WS_HIGH_WATER) { netPaused = true; syncPause(); netTimer = setTimeout(watchNet, 50); }
+  });
   term.onExit(() => { if (ws.readyState === 1) ws.close(1000, 'session ended'); });
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
   ws.on('message', (raw) => {
+    ws.isAlive = true;
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (m.t === 'i' && typeof m.d === 'string') term.write(m.d);
     else if (m.t === 'r') term.resize(Math.max(20, Math.min(500, m.c | 0)), Math.max(5, Math.min(200, m.r | 0)));
+    else if (m.t === 'pause' || m.t === 'resume') { clientPaused = m.t === 'pause'; syncPause(); }
   });
-  ws.on('close', () => { try { term.kill(); } catch {} });
+  ws.on('close', () => { closed = true; clearTimeout(netTimer); try { term.kill(); } catch {} });
 });
+
+// Phones and laptops that sleep leave sockets half-open. Ping every client; one that missed the last ping is
+// dropped, which also ends its `tmux attach` (otherwise it keeps counting as a viewer and can pin the window size).
+const WS_HIGH_WATER = 1024 * 1024, WS_LOW_WATER = 256 * 1024;
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 30000);
+heartbeat.unref();
 
 // ------------------------------------------------------------- startup ----
 // `node server.js` starts listening. Tests require() this file instead and call start()/stop() themselves.
@@ -718,6 +761,7 @@ function start({ port = PORT, previewPort = PREVIEW_PORT, host = '0.0.0.0', hand
 
 // Close terminals and both servers. Resolves once they have stopped accepting connections.
 function stop() {
+  clearInterval(heartbeat);
   for (const ws of wss.clients) {
     try { ws.close(1001, 'server restarting'); } catch {}
   }

@@ -176,7 +176,7 @@ function renderLab() {
   const tbody = h('tbody');
   for (const m of models) {
     const rMap = testState.results?.[m.name] || {};
-    const ctx = m.numCtx || ollamaState.serverCtx;
+    const ctx = m.ctx?.value || m.numCtx || ollamaState.serverCtx;
     const row = h('tr', {},
       h('td', { class: 'lab-model-col' },
         h('div', { class: 'lab-model-name', title: m.name }, m.name),
