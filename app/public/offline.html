@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d10">
+  <!-- Shown by the service worker when Agent Hub can't be reached. Reloading tries again (no script: the CSP forbids inline JS). -->
+  <meta http-equiv="refresh" content="10">
+  <title>Agent Hub · can't connect</title>
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px; box-sizing: border-box;
+      background: #0b0d10; color: #e6e8eb; font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    main { max-width: 420px; display: grid; gap: 14px; justify-items: center; text-align: center; }
+    img { width: 72px; height: 72px; }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.01em; }
+    p { margin: 0; color: #a7adb7; }
+    a { display: inline-block; margin-top: 6px; padding: 11px 22px; border-radius: 999px; background: #ff9f62; color: #2b1300; font-weight: 700; text-decoration: none; }
+    small { color: #7d848f; }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="/icons/icon.svg" alt="">
+    <h1>Can't reach Agent Hub</h1>
+    <p>The server didn't answer. Check that you're on the same network (or Tailscale) and that the container is running.</p>
+    <a href="/">Try again</a>
+    <small>Retrying automatically every 10 seconds. Your sessions keep running on the server.</small>
+  </main>
+</body>
+</html>

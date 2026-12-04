@@ -4,6 +4,7 @@ import { $, api, busy, h, m3Confirm, setRailBadge } from './core.js';
 import { AGENT_LABEL, AGENT_SHORT, OLLAMA_CLIS_ORDER } from './agentinfo.js';
 import { keepOpen } from './workspace.js';
 import { openOllamaLab, renderLab } from './lab.js';
+import { openModelCheck } from './modelcheck.js';
 import { ago } from './automations.js';
 
 let ollamaState = {};
@@ -79,6 +80,12 @@ async function loadOllama() {
   const s = ollamaState = await api('GET', '/api/ollama');
   if (document.activeElement !== $('#ollamaUrl')) $('#ollamaUrl').value = s.url || '';
   if (document.activeElement !== $('#serverCtx')) $('#serverCtx').value = s.serverCtx;
+  const src = s.serverCtxSource;
+  $('#serverCtxNote').textContent = src?.kind === 'detected'
+    ? `Detected from ${src.model} ${ago(src.at)}: models without num_ctx run with ${Number(s.serverCtx).toLocaleString()} tokens. Re-detected each time Agent Hub loads such a model.`
+    : src?.kind === 'manual'
+      ? 'Set by hand. It is replaced automatically the next time Agent Hub loads a model without num_ctx.'
+      : 'Not detected yet. It is read from the server the first time Agent Hub loads a model without num_ctx (Check context does this).';
   const st = $('#ollamaStatus'); st.replaceChildren(); st.className = 'small';
   if (!s.url) {
     st.classList.add('muted');
@@ -135,7 +142,10 @@ function renderOllamaModels() {
   const configured = new Set(OLLAMA_CLIS_ORDER.flatMap((k) => s.applied?.[k] || []));
   if (!s.models.length) box.append(h('p', { class: 'muted small' }, 'No models on this Ollama server yet. Pull one below.'));
   for (const m of s.models) {
-    const ctx = m.numCtx || s.serverCtx;
+    const ctx = m.ctx?.value || m.numCtx || s.serverCtx;
+    const ctxTip = m.ctx?.verified
+      ? `CLIs get ${ctx.toLocaleString()} tokens, matching what the server runs${m.ctx.source === 'last-check' ? ' (last check)' : ''}`
+      : `Estimate: ${m.numCtx ? 'num_ctx on this model' : 'server default'}. Not verified on the server yet. Open Check context to verify.`;
     const ctxCls = ctx >= 32768 ? 'live' : ctx >= 16384 ? '' : 'warn';
     const canGrow = (m.ctxMax || 131072) > ctx && ctx < 32768;
     const target = Math.min(32768, m.ctxMax || 32768);
@@ -154,7 +164,7 @@ function renderOllamaModels() {
         h('div', { class: 'top badges' },
           m.params && h('span', { class: 'badge' }, m.params),
           h('span', { class: 'badge' }, gb(m.size)),
-          h('span', { class: 'badge ' + ctxCls, title: m.numCtx ? 'num_ctx set on this model' : 'server default — no num_ctx on this model' }, `ctx ${kctx(ctx)}${m.numCtx ? '' : '*'}`),
+          h('span', { class: 'badge ' + ctxCls, title: ctxTip, style: 'cursor:pointer', onclick: () => openModelCheck(m.name) }, `ctx ${kctx(ctx)}${m.ctx?.verified ? ' ✓' : ' ?'}`),
           m.tools ? h('span', { class: 'badge live' }, 'tools') : h('span', { class: 'badge bad', title: 'Coding agents need tool calling; this model will likely not work' }, 'no tools'),
           m.thinking && h('span', { class: 'badge' }, 'thinking'),
           m.vision && h('span', { class: 'badge' }, 'vision'),
@@ -164,6 +174,7 @@ function renderOllamaModels() {
         keepOpen(`olm:${m.name}`, h('summary', {}, canGrow ? 'details · context too small' : 'details'),
           m.usage && h('div', { class: 'usage ' + m.usage.level }, m.usage.text),
           h('div', { class: 'small muted' }, 'Configured in: ', where.length ? where.join(', ') : 'not yet — tick it and click Apply'),
+          h('div', {}, h('button', { type: 'button', style: 'font-size:11px;padding:3px 8px', class: 'tonal', onclick: () => openModelCheck(m.name) }, 'Check context & CLIs…')),
           m.tools && testPanel(m),
           canGrow && h('div', { class: 'small' },
             h('button', { style: 'font-size:11px;padding:2px 6px', title: `Creates a copy of this model with num_ctx ${target}. Uses more memory on the Ollama PC.`,

@@ -10,6 +10,10 @@
   <meta name="apple-mobile-web-app-title" content="Agent Hub">
   <meta name="format-detection" content="telephone=no">
   <title>Agent Hub</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="/icons/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <link rel="stylesheet" href="/vendor/xterm/css/xterm.css">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -188,6 +192,7 @@
           </form>
           <div id="ollamaStatus" class="small muted"></div>
           <div id="ollamaRuntimeInfo" class="small hidden"></div>
+          <button id="openModelCheck" type="button" class="tonal" title="For every local model: the context the server really runs, what each CLI gets, saved configs and Lab results">Context &amp; compatibility check…</button>
           <div id="ollamaBody" class="hidden stack">
             <div class="row wrap">
               <button id="openOllamaLab" type="button" class="primary" style="flex:1">CLI Compatibility Lab…</button>
@@ -226,7 +231,7 @@
                 <input id="serverCtx" type="text" inputmode="numeric" style="width:110px">
                 <button type="submit" class="tonal">Save</button>
               </form>
-              <p class="small muted" style="margin:6px 0 0">Used for models without <code>num_ctx</code>. Match your <code>OLLAMA_CONTEXT_LENGTH</code>, then apply again.</p>
+              <p id="serverCtxNote" class="small muted" style="margin:6px 0 0">Used for models without <code>num_ctx</code>. Detected automatically when Agent Hub loads such a model; only set it by hand if detection hasn't run.</p>
             </details>
           </div>
 
@@ -267,6 +272,17 @@
 
         <!-- Pane: System, Accounts & Appearance -->
         <section class="pane" data-pane="system">
+          <div id="installCard" class="surface-card stack install-card hidden">
+            <div class="row" style="gap:12px">
+              <img src="/icons/icon-192.png" alt="" width="40" height="40" style="border-radius:10px">
+              <div style="min-width:0">
+                <b>Install Agent Hub as an app</b>
+                <div id="installHint" class="small muted"></div>
+              </div>
+            </div>
+            <button id="installBtn" class="primary hidden" type="button">Install</button>
+          </div>
+
           <div class="sec-h">
             <h2>Accounts</h2>
             <button id="refreshStatus" class="icon-btn" type="button" title="Re-check accounts" aria-label="Re-check accounts">
@@ -364,15 +380,19 @@
         </button>
         <div id="tabs" class="tab-list"></div>
         <div class="toolbar-group">
+          <!-- data-menu: the label used in the "⋯" menu that holds these tools on small screens -->
           <button id="splitBtn" class="tool compact hide-mobile" type="button" title="Toggle side-by-side split terminals">Split</button>
-          <button id="snippetsBtn" class="tool compact" type="button" title="Saved prompt snippets">Snippets</button>
-          <button id="uploadImgBtn" class="tool compact" type="button" title="Upload image or file into container and paste path (or drag/paste onto terminal)">Img</button>
-          <button id="previewBtn" class="tool compact" type="button" title="Preview a localhost dev server running inside the container">Preview</button>
-          <button id="fontDown" class="tool compact" type="button" title="Decrease terminal font size">A−</button>
-          <button id="fontUp" class="tool compact" type="button" title="Increase terminal font size">A+</button>
+          <button id="snippetsBtn" class="tool compact in-menu" type="button" data-menu="Saved prompt snippets" title="Saved prompt snippets">Snippets</button>
+          <button id="uploadImgBtn" class="tool compact in-menu" type="button" data-menu="Upload image or file" title="Upload image or file into container and paste path (or drag/paste onto terminal)">Img</button>
+          <button id="textBtn" class="tool compact in-menu" type="button" data-menu="Text view (read &amp; copy)" title="Show the session's output as plain text to read and copy">Text</button>
+          <button id="previewBtn" class="tool compact in-menu" type="button" data-menu="Preview a dev server" title="Preview a localhost dev server running inside the container">Preview</button>
+          <button id="fontDown" class="tool compact in-menu" type="button" data-menu="Smaller text" title="Decrease terminal font size">A−</button>
+          <button id="fontUp" class="tool compact in-menu" type="button" data-menu="Larger text" title="Increase terminal font size">A+</button>
           <button id="keysToggle" class="tool compact" type="button" title="Toggle quick keys bar (Esc, Tab, Ctrl+C, arrows)">Keys</button>
           <button id="pasteBtn" class="tool primary-tonal" type="button" title="Paste text into the current terminal">Paste</button>
+          <button id="moreBtn" class="tool compact only-mobile" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="More terminal tools" title="More tools">⋯</button>
         </div>
+        <div id="toolMenu" class="tool-menu hidden" role="menu" aria-label="Terminal tools"></div>
         <input id="uploadFileInput" type="file" class="hidden" accept="image/*,.pdf,.txt,.md,.json,.csv,.log">
       </div>
       <div id="keybar" class="keybar hidden" aria-label="Terminal quick keys"></div>
@@ -836,7 +856,7 @@
         <label>Fallback context window <input name="contextWindow" type="text" inputmode="numeric" value="32768" title="Used only for models whose /v1/models response omits context length"></label>
       </div>
       <label>Server type
-        <select name="kind"><option value="openai">OpenAI-compatible</option><option value="llamacpp">llama.cpp</option></select>
+        <select name="kind"><option value="openai">OpenAI-compatible</option><option value="llamacpp">llama.cpp</option><option value="llamaswap">llama-swap (llama.cpp)</option></select>
       </label>
       <div class="row">
         <button id="providerDiscover" type="button" class="tonal">Discover /models</button>
@@ -905,6 +925,47 @@
 
       <div id="labDetailBox" class="surface-card lab-detail hidden"></div>
     </div>
+  </dialog>
+
+  <!-- Text view: a session's screen + scrollback as plain, selectable text -->
+  <dialog id="textDlg" class="catalog wide">
+    <div class="cat-head">
+      <div>
+        <h3 id="textTitle">Terminal text</h3>
+        <div class="small muted">The session's output as plain text. Select any part, or copy it all.</div>
+      </div>
+      <div class="row tight">
+        <button id="textCopy" class="tonal" type="button">Copy all</button>
+        <button id="textRefresh" class="tonal" type="button">Refresh</button>
+        <button id="textClose" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <pre id="textBody" class="text-view" tabindex="0"></pre>
+  </dialog>
+
+  <!-- Context & compatibility check: server context vs. what each CLI gets, saved configs, Lab results -->
+  <dialog id="modelCheckDlg" class="catalog wide mc-dlg" aria-labelledby="mcHeading">
+    <div class="cat-head mc-head">
+      <div>
+        <h3 id="mcHeading">Model setup check</h3>
+        <div class="small muted mc-sub">Is each local model set up right for your coding CLIs? Tap one to see why, and fix it.</div>
+      </div>
+      <div class="row tight mc-head-actions">
+        <button id="mcRefresh" class="icon-btn" type="button" title="Refresh" aria-label="Refresh">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button>
+        <button id="mcClose" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <div id="mcProgress" class="mc-progress hidden" aria-live="polite"></div>
+    <div id="mcListView" class="mc-body">
+      <div class="mc-summary-row">
+        <div id="mcSummary" class="mc-summary"></div>
+        <button id="mcCheckAll" class="tonal" type="button" title="Read the real context from the server for each model">Check all</button>
+      </div>
+      <div id="mcList" class="mc-list"></div>
+    </div>
+    <div id="mcDetail" class="mc-body mc-detail hidden"></div>
   </dialog>
 
   <script src="/vendor/xterm/lib/xterm.js"></script>

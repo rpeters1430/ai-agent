@@ -2,6 +2,8 @@
 import { init as init_auth } from './auth.js';
 import { init as init_terminals } from './terminals.js';
 import { init as init_lab } from './lab.js';
+import { init as init_modelcheck } from './modelcheck.js';
+import { init as init_pwa } from './pwa.js';
 import { init as init_catalog } from './catalog.js';
 import { init as init_nav } from './nav.js';
 import { init as init_automations } from './automations.js';
@@ -11,7 +13,7 @@ import { $, api, busy, m3Confirm, m3Prompt } from './core.js';
 import { initTheme } from './theme.js';
 import { showLogin } from './auth.js';
 import { loadGh, loadLocal, loadSessions, loadStatus, open, renderGh, renderLocal, sessions, status } from './workspace.js';
-import { activate, connect, initKeybar, pasteDialog, setFontSize, termFontSize } from './terminals.js';
+import { activate, connect, initKeybar, pasteDialog, restoreTabs, setFontSize, termFontSize } from './terminals.js';
 import { loadOllama } from './ollama.js';
 import { pollOpenUrls } from './openurls.js';
 import { closeMobileSheet, initNavRail, openMobileSheet } from './nav.js';
@@ -40,6 +42,7 @@ async function start() {
   for (const [name, e] of open) {
     if (e.paused && !e.closed && sessions.some((s) => s.name === name)) connect(name, e);
   }
+  restoreTabs(); // after a reload, reopen the terminals that were open (no-op when tabs are already open)
   clearInterval(state.sessionsTimer);
   clearInterval(state.openUrlsTimer);
   state.sessionsTimer = setInterval(() => loadSessions().catch(() => {}), 15000);
@@ -50,6 +53,8 @@ async function start() {
 init_auth();
 init_terminals();
 init_lab();
+init_modelcheck();
+init_pwa();
 init_catalog();
 init_nav();
 init_automations();

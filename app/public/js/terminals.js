@@ -1,9 +1,10 @@
-// Terminal tabs: xterm + WebSocket per tmux session, split view, mobile key bar, paste, font size.
+// Terminal tabs: xterm + WebSocket per tmux session, split view, mobile key bar, paste, font size, text view.
 import { state } from './state.js';
 import { $, api, h, m3Prompt, showDialog } from './core.js';
 import { xtermTheme } from './theme.js';
 import { loadSessions, open, sessions } from './workspace.js';
 import { closeMobileSheet, isMobile } from './nav.js';
+import { showNoticeToast } from './upload.js';
 
 async function launch(opts) {
   const { name } = await api('POST', '/api/sessions', opts);
@@ -14,12 +15,21 @@ async function launch(opts) {
 
 let termFontSize = 13;
 
+// Phones: focusing the terminal opens the on-screen keyboard. Only move focus there when the keyboard is already up,
+// so switching tabs, closing dialogs or tapping the key bar doesn't pop the keyboard open.
+const touchOnly = () => window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+function focusTerm(e) {
+  if (!e) return;
+  if (touchOnly() && !document.documentElement.classList.contains('kb-open')) return;
+  e.term.focus();
+}
+
 function setFontSize(next, focus = true) {
   termFontSize = Math.max(10, Math.min(22, next));
   try { localStorage.setItem('termFontSize', String(termFontSize)); } catch {}
   for (const e of open.values()) e.term.options.fontSize = termFontSize;
   const cur = open.get(state.active);
-  if (cur) requestAnimationFrame(() => { try { cur.fit.fit(); } catch {} if (focus) cur.term.focus(); });
+  if (cur) requestAnimationFrame(() => { try { cur.fit.fit(); } catch {} if (focus) focusTerm(cur); });
 }
 
 // Touch: one-finger swipe scrolls (mouse wheel to tmux / the app, or xterm's scrollback),
@@ -93,7 +103,7 @@ function sendRawToActive(seq) {
   const e = open.get(state.active);
   if (!e || e.ws?.readyState !== 1) return;
   e.ws.send(JSON.stringify({ t: 'i', d: seq }));
-  e.term.focus();
+  focusTerm(e);
 }
 
 // Sticky modifiers for the on-screen keybar: tap = next key only, double-tap = locked until tapped again.
@@ -144,10 +154,13 @@ function initKeybar() {
   ];
   const bar = $('#keybar'), btn = $('#keysToggle');
   const lastTap = {};
+  // Keep focus (and the phone keyboard) on the terminal: a pointerdown with preventDefault stops the button from
+  // taking focus for touch as well as mouse, while the click still fires.
+  const keep = (ev) => ev.preventDefault();
   bar.replaceChildren(...keys.map((k) => {
     if (k === '|') return h('span', { class: 'sep', 'aria-hidden': 'true' });
     const [label, seq] = k;
-    const attrs = { type: 'button', onmousedown: (ev) => ev.preventDefault() };   // keep the terminal focused (keyboard stays up)
+    const attrs = { type: 'button', tabindex: '-1', onmousedown: keep, onpointerdown: keep };
     if (seq.startsWith('mod:')) {
       const m = seq.slice(4);
       attrs.class = 'mod';
@@ -158,7 +171,7 @@ function initKeybar() {
         else mods[m] = mods[m] ? 0 : 1;
         lastTap[m] = now;
         renderMods();
-        open.get(state.active)?.term.focus();
+        focusTerm(open.get(state.active));
       };
       const b = h('button', attrs, label);
       modBtns[m] = b;
@@ -188,8 +201,56 @@ function initKeybar() {
   btn.addEventListener('click', () => setOpen(bar.classList.contains('hidden')));
 }
 
-function attach(name, label) {
-  closeMobileSheet();
+// ---------------------------------------------------------- clipboard ----
+// tmux copies a mouse selection with OSC 52 (set-clipboard on). xterm.js ignores that sequence by itself, so
+// selections never reached the device clipboard; handle it here.
+function copyText(text, what = 'Copied') {
+  const ok = () => showNoticeToast(what, `${text.length.toLocaleString()} characters copied to the clipboard.`);
+  const fallback = () => {
+    const prev = document.activeElement;
+    const ta = h('textarea', { style: 'position:fixed;top:0;left:0;opacity:0', readonly: true });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    let done = false;
+    try { done = document.execCommand('copy'); } catch {}
+    ta.remove();
+    prev?.focus?.();
+    if (done) ok();
+    else showNoticeToast('Copy blocked', 'This browser only allows copying on HTTPS or after a tap. Open Text view and copy from there.');
+  };
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(ok, fallback);
+  else fallback();
+}
+function onOsc52(data) {
+  const b64 = data.slice(data.indexOf(';') + 1);
+  if (!b64 || b64 === '?') return true;                 // a clipboard read request: never answered
+  try {
+    const text = new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+    if (text) copyText(text);
+  } catch { /* not base64: ignore */ }
+  return true;
+}
+
+// ---------------------------------------------------------- tab state ----
+// Open tabs survive a reload (phones and installed apps reload often) and come back in the same order.
+function saveTabs() {
+  try { localStorage.setItem('openTabs', JSON.stringify({ names: [...open.keys()], active: state.active })); } catch {}
+}
+function restoreTabs() {
+  if (open.size) return;
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('openTabs') || 'null'); } catch {}
+  if (!saved?.names?.length) return;
+  for (const name of saved.names) {
+    const s = sessions.find((x) => x.name === name);
+    if (s) attach(name, s.label || name, { restoring: true });
+  }
+  if (saved.active && open.has(saved.active)) activate(saved.active);
+}
+
+function attach(name, label, { restoring = false } = {}) {
+  if (!restoring) closeMobileSheet();
   if (open.has(name)) return activate(name);
   const el = h('div', { class: 'term' });
   $('#terms').append(el);
@@ -201,6 +262,7 @@ function attach(name, label) {
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit); term.loadAddon(new WebLinksAddon.WebLinksAddon());
   term.open(el);
+  term.parser?.registerOscHandler?.(52, onOsc52);
   // Phone keyboards: no auto-capitalize / autocorrect / predictive junk in the terminal.
   if (term.textarea) {
     for (const [k, v] of [['autocapitalize', 'off'], ['autocorrect', 'off'], ['autocomplete', 'off'], ['spellcheck', 'false'], ['enterkeyhint', 'send']]) term.textarea.setAttribute(k, v);
@@ -212,16 +274,16 @@ function attach(name, label) {
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === 'v') return false;              // native paste event -> xterm -> pty
     if (k === 'c' && term.hasSelection() && (e.metaKey || (e.ctrlKey && e.shiftKey))) {
-      navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+      copyText(term.getSelection());
       return false;
     }
     return true;
   });
   const dot = h('span', { class: 'dot', title: 'connecting' });
-  const tab = h('button', { class: 'tab', onclick: () => activate(name) }, dot, h('span', {}, label),
+  const tab = h('button', { class: 'tab', title: label, onclick: () => activate(name) }, dot, h('span', { class: 'tab-label' }, label),
     h('span', { class: 'x', title: 'Close tab (session keeps running)', onclick: (e) => { e.stopPropagation(); closeTab(name); } }, '×'));
   $('#tabs').append(tab);
-  const entry = { term, fit, el, tab, dot, ws: null, closed: false, paused: false, bytes: 0, retries: 0, reconnTimer: null };
+  const entry = { term, fit, el, tab, dot, label, ws: null, banner: null, closed: false, paused: false, connectedOnce: false, retries: 0, reconnTimer: null };
   el.addEventListener('mousedown', () => {
     if (splitMode && state.active !== name) {
       splitSecondary = state.active;
@@ -230,42 +292,97 @@ function attach(name, label) {
     }
   });
   open.set(name, entry);
-  activate(name);
+  if (!restoring || !state.active) activate(name); else renderTermLayout();
   connect(name, entry);
   term.onData((d) => entry.ws?.readyState === 1 && entry.ws.send(JSON.stringify({ t: 'i', d: applyMods(d) })));
   term.onResize(({ cols, rows }) => entry.ws?.readyState === 1 && entry.ws.send(JSON.stringify({ t: 'r', c: cols, r: rows })));
+  saveTabs();
 }
+
+// A status strip over the terminal for connection problems, instead of text written into the session.
+function setBanner(entry, text, actions = []) {
+  if (!text) { entry.banner?.remove(); entry.banner = null; return; }
+  if (!entry.banner) { entry.banner = h('div', { class: 'term-banner', role: 'status' }); entry.el.append(entry.banner); }
+  entry.banner.replaceChildren(h('span', {}, text), ...actions);
+}
+
+// Flow control: when xterm falls this far behind, ask the server to pause the session's output until it catches up.
+const FLOW_HIGH = 512 * 1024, FLOW_LOW = 64 * 1024;
 
 function connect(name, entry) {
   clearTimeout(entry.reconnTimer); entry.reconnTimer = null;
   entry.paused = false;
+  if (entry.ws) {                                          // replacing a live or dying socket: silence it first
+    const old = entry.ws;
+    old.onopen = old.onmessage = old.onerror = old.onclose = null;
+    try { old.close(); } catch {}
+  }
   try { entry.fit.fit(); } catch {}
+  // A hidden tab can't measure itself; it will be shown in the same space as the visible one, so borrow its size
+  // rather than announcing 80×24 (which would also shrink the session for anyone else viewing it).
+  const ref = open.get(state.active);
+  if (entry.el.classList.contains('hidden') && ref && ref !== entry && ref.term.cols > 0) {
+    try { entry.term.resize(ref.term.cols, ref.term.rows); } catch {}
+  }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws/term?session=${encodeURIComponent(name)}&cols=${entry.term.cols}&rows=${entry.term.rows}`);
   entry.ws = ws;
+  const flow = { pending: 0, paused: false };
+  const send = (m) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); };
   const setDot = (cls, title) => { entry.dot.className = 'dot ' + cls; entry.dot.title = title; };
-  ws.onopen = () => { entry.retries = 0; setDot('on', 'connected'); };
+  ws.onopen = () => {
+    entry.retries = 0;
+    setDot('on', 'connected');
+    setBanner(entry, null);
+    // tmux redraws the whole screen on attach. Start clean so nothing from before the drop is left behind.
+    if (entry.connectedOnce) entry.term.reset();
+    entry.connectedOnce = true;
+    // The size in the URL can be stale: a tab that connected while hidden measured nothing, and a resize made while
+    // the socket was still opening was dropped. Send the current size now so tmux draws for the real screen.
+    try { if (!entry.el.classList.contains('hidden')) entry.fit.fit(); } catch {}
+    send({ t: 'r', c: entry.term.cols, r: entry.term.rows });
+  };
   ws.onmessage = (ev) => {
     const d = typeof ev.data === 'string' ? ev.data : '';
-    entry.bytes += d.length;
-    entry.term.write(d);
-    setDot('on', `connected · ${entry.bytes} bytes received`);
+    if (!d) return;
+    flow.pending += d.length;
+    entry.term.write(d, () => {
+      flow.pending -= d.length;
+      if (flow.paused && flow.pending < FLOW_LOW) { flow.paused = false; send({ t: 'resume' }); }
+    });
+    if (!flow.paused && flow.pending > FLOW_HIGH) { flow.paused = true; send({ t: 'pause' }); }
   };
   ws.onerror = () => setDot('off', 'connection error');
   ws.onclose = (ev) => {
+    if (entry.ws !== ws) return;
     setDot('off', `disconnected (code ${ev.code})`);
     if (entry.closed || entry.paused) return;
-    const delay = Math.min(15000, 1500 * Math.pow(2, entry.retries));
-    entry.retries = Math.min(entry.retries + 1, 5);
-    entry.term.write('\r\n\x1b[33m[disconnected — reconnecting…]\x1b[0m\r\n');
-    entry.reconnTimer = setTimeout(async () => {
-      if (entry.closed || entry.paused) return;
-      try { await loadSessions(); } catch { return; }
-      if (entry.closed || entry.paused) return;
-      if (sessions.some((s) => s.name === name)) connect(name, entry);
-      else entry.term.write('\x1b[31m[session ended]\x1b[0m\r\n');
-    }, delay);
+    const delay = Math.min(10000, 1000 * Math.pow(2, entry.retries));
+    entry.retries = Math.min(entry.retries + 1, 4);
+    setBanner(entry, 'Disconnected. Reconnecting…', [h('button', { type: 'button', onclick: () => reconnectNow(name, entry) }, 'Retry now')]);
+    entry.reconnTimer = setTimeout(() => tryReconnect(name, entry), delay);
   };
+}
+
+async function tryReconnect(name, entry) {
+  if (entry.closed || entry.paused) return;
+  try {
+    await loadSessions();
+  } catch {
+    // Agent Hub itself is unreachable (restarting, network down): keep trying instead of giving up.
+    if (!entry.closed && !entry.paused) entry.reconnTimer = setTimeout(() => tryReconnect(name, entry), 3000);
+    return;
+  }
+  if (entry.closed || entry.paused) return;
+  if (sessions.some((s) => s.name === name)) connect(name, entry);
+  else setBanner(entry, 'This session has ended.', [h('button', { type: 'button', onclick: () => closeTab(name) }, 'Close tab')]);
+}
+
+function reconnectNow(name, entry) {
+  clearTimeout(entry.reconnTimer); entry.reconnTimer = null;
+  entry.retries = 0;
+  setBanner(entry, 'Reconnecting…');
+  tryReconnect(name, entry);
 }
 
 // Type text into the active terminal (bracketed paste when the program supports it).
@@ -274,7 +391,7 @@ function sendToActive(text, enter) {
   if (!e) { showDialog('No terminal open', 'Open the session first, then paste.'); return false; }
   if (text) e.term.paste(text);
   if (enter) setTimeout(() => e.ws?.readyState === 1 && e.ws.send(JSON.stringify({ t: 'i', d: '\r' })), 50);
-  e.term.focus();
+  focusTerm(e);
   return true;
 }
 async function pasteDialog() {
@@ -282,6 +399,24 @@ async function pasteDialog() {
   try { text = await navigator.clipboard.readText(); } catch {}   // only works on https/localhost
   if (!text) text = (await m3Prompt('Paste into terminal', 'Enter or paste text to send to the active terminal:', '', { okLabel: 'Send' })) || '';
   if (text) sendToActive(text, false);
+}
+
+// ---------------------------------------------------------- text view ----
+// The session's screen and scrollback as selectable text: the reliable way to read back and copy on a phone.
+async function openTextView() {
+  const e = open.get(state.active);
+  if (!e) { showDialog('No terminal open', 'Open a session first.'); return; }
+  const name = state.active;
+  const dlg = $('#textDlg'), body = $('#textBody');
+  $('#textTitle').textContent = e.label || name;
+  body.textContent = 'Loading…';
+  closeMobileSheet();
+  if (!dlg.open) dlg.showModal();
+  try {
+    const { text } = await api('GET', `/api/sessions/${encodeURIComponent(name)}/text?lines=5000`);
+    body.textContent = text || '(empty)';
+    body.scrollTop = body.scrollHeight;
+  } catch (err) { body.textContent = err.message; }
 }
 
 let splitMode = false;
@@ -313,7 +448,8 @@ function renderTermLayout() {
     const s = showSplit ? open.get(splitSecondary) : null;
     try { p?.fit.fit(); } catch {}
     try { s?.fit.fit(); } catch {}
-    p?.term.focus();
+    p?.tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    focusTerm(p);
   });
 }
 
@@ -334,6 +470,7 @@ function setSplitPair(first, second) {
   splitSecondary = second;
   splitMode = !!(first && second && first !== second);
   renderTermLayout();
+  saveTabs();
 }
 
 function activate(name) {
@@ -342,12 +479,15 @@ function activate(name) {
   }
   state.active = name;
   renderTermLayout();
+  saveTabs();
 }
 
 function closeTab(name) {
   const e = open.get(name); if (!e) return;
   clearTimeout(e.reconnTimer); e.reconnTimer = null;
-  e.closed = true; e.ws?.close(); e.term.dispose(); e.el.remove(); e.tab.remove(); open.delete(name);
+  e.closed = true;
+  if (e.ws) { e.ws.onclose = null; e.ws.close(); }
+  e.term.dispose(); e.el.remove(); e.tab.remove(); open.delete(name);
   if (splitSecondary === name) splitSecondary = null;
   if (state.active === name) {
     const next = [...open.keys()].pop();
@@ -355,6 +495,7 @@ function closeTab(name) {
   }
   if (open.size < 2) splitMode = false;
   renderTermLayout();
+  saveTabs();
 }
 
 // Size the app to the *visible* viewport so the on-screen keyboard never covers the terminal.
@@ -383,6 +524,25 @@ function syncViewport() {
   refitSoon();
 }
 
+// Small screens: the less-used terminal tools move into a "⋯" menu so the tabs get the width.
+function initToolMenu() {
+  const btn = $('#moreBtn'), menu = $('#toolMenu');
+  if (!btn || !menu) return;
+  const close = () => { menu.classList.add('hidden'); btn.setAttribute('aria-expanded', 'false'); };
+  const build = () => menu.replaceChildren(...[...document.querySelectorAll('.toolbar-group .tool[data-menu]')].map((src) =>
+    h('button', { type: 'button', role: 'menuitem', onclick: () => { close(); src.click(); } }, src.dataset.menu)));
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!menu.classList.contains('hidden')) return close();
+    build();
+    menu.classList.remove('hidden');
+    btn.setAttribute('aria-expanded', 'true');
+    menu.querySelector('button')?.focus();
+  });
+  document.addEventListener('click', (e) => { if (!menu.contains(e.target)) close(); });
+  menu.addEventListener('keydown', (e) => { if (e.key === 'Escape') { close(); btn.focus(); } });
+}
+
 // Start-up code (wires the UI). main.js calls this once every module has loaded.
 function init() {
   try {
@@ -394,8 +554,27 @@ function init() {
   window.visualViewport?.addEventListener('resize', syncViewport);
   window.visualViewport?.addEventListener('scroll', () => { if (window.scrollY) window.scrollTo(0, 0); });
   document.addEventListener('focusout', () => setTimeout(syncViewport, 120));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncViewport(); });
+  // Back from the background (phone unlocked, app switched back): the sockets may have died silently, so reattach
+  // anything that isn't connected, and anything that sat in the background long enough to be suspect.
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    syncViewport();
+    const away = hiddenAt ? Date.now() - hiddenAt : 0;
+    for (const [name, e] of open) {
+      if (e.closed || e.paused) continue;
+      if (e.ws?.readyState !== 1 || away > 20000) reconnectNow(name, e);
+    }
+  });
+  window.addEventListener('online', () => {
+    for (const [name, e] of open) if (!e.closed && !e.paused && e.ws?.readyState !== 1) reconnectNow(name, e);
+  });
+  $('#textBtn')?.addEventListener('click', openTextView);
+  $('#textClose')?.addEventListener('click', () => $('#textDlg').close());
+  $('#textCopy')?.addEventListener('click', () => copyText($('#textBody').textContent, 'Copied all'));
+  $('#textRefresh')?.addEventListener('click', () => openTextView());
+  initToolMenu();
   syncViewport();
 }
 
-export { launch, termFontSize, setFontSize, initKeybar, attach, connect, sendToActive, pasteDialog, toggleSplit, setSplitPair, activate, closeTab, init };
+export { launch, termFontSize, setFontSize, initKeybar, attach, connect, sendToActive, pasteDialog, toggleSplit, setSplitPair, activate, closeTab, restoreTabs, openTextView, init };

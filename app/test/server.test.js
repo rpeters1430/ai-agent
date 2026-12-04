@@ -183,12 +183,49 @@ test('sessions: start a shell in a repo, list it, type into it over the terminal
   ws.send(JSON.stringify({ t: 'i', d: 'echo "$((6*7))-marker $(basename $PWD)"\r' }));
   const end = Date.now() + 10000;
   while (!/42-marker termrepo/.test(out) && Date.now() < end) await new Promise((r2) => setTimeout(r2, 100));
-  ws.close();
   assert.match(out, /42-marker termrepo/, 'the shell ran in the repo and its output came back over the WebSocket');
+
+  // Flow control: while the browser says it is behind (pause), the session's output is held back; resume delivers it.
+  ws.send(JSON.stringify({ t: 'pause' }));
+  await new Promise((r2) => setTimeout(r2, 200));
+  ws.send(JSON.stringify({ t: 'i', d: 'echo "$((7*11))-held"\r' }));
+  await new Promise((r2) => setTimeout(r2, 1200));
+  assert.doesNotMatch(out, /77-held/, 'no output while paused');
+  ws.send(JSON.stringify({ t: 'resume' }));
+  const end2 = Date.now() + 10000;
+  while (!/77-held/.test(out) && Date.now() < end2) await new Promise((r2) => setTimeout(r2, 100));
+  assert.match(out, /77-held/, 'held output arrives after resume');
+  ws.close();
+
+  // Text view: the screen and scrollback as plain text.
+  r = await call('GET', `/api/sessions/${name}/text?lines=500`, { cookie });
+  assert.equal(r.status, 200);
+  assert.match(r.json.text, /42-marker termrepo/);
+  assert.equal((await call('GET', '/api/sessions/bad%20name/text', { cookie })).status, 400);
+  assert.equal((await call('GET', '/api/sessions/no-such-session/text', { cookie })).status, 404);
 
   assert.equal((await call('DELETE', `/api/sessions/${name}`, { cookie })).json.ok, true);
   r = await call('GET', '/api/sessions', { cookie });
   assert.ok(!r.json.sessions.some((x) => x.name === name));
+});
+
+test('installable app: manifest, service worker, offline page and icons are served without signing in', async () => {
+  const manifest = await call('GET', '/manifest.webmanifest');
+  assert.equal(manifest.status, 200);
+  assert.match(manifest.headers.get('content-type'), /manifest\+json|json/);
+  const m = JSON.parse(manifest.text);
+  assert.equal(m.display, 'standalone');
+  assert.ok(m.icons.some((i) => i.sizes === '192x192') && m.icons.some((i) => i.sizes === '512x512'), 'install needs 192 and 512 icons');
+  for (const icon of m.icons) assert.equal((await call('GET', icon.src)).status, 200, icon.src);
+  const sw = await call('GET', '/sw.js');
+  assert.equal(sw.status, 200);
+  assert.match(sw.headers.get('content-type'), /javascript/);
+  assert.match(sw.text, /\/api\//, 'the service worker leaves the API alone');
+  const offline = await call('GET', '/offline.html');
+  assert.equal(offline.status, 200);
+  assert.doesNotMatch(offline.text, /<script/, 'no inline script: the CSP forbids it');
+  const page = await call('GET', '/');
+  assert.match(page.text, /rel="manifest" href="\/manifest\.webmanifest"/);
 });
 
 test('unknown routes and static UI', async () => {

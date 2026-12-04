@@ -114,7 +114,25 @@ Select a CLI and a model to start a session. Agent Hub checks the selected model
 
 For a llama.cpp router, use the OpenAI API URL, such as `http://192.168.50.163:9292/v1`. Agent Hub detects llama.cpp and requests `/props?model=…` for the selected model. Discovery lists available models without loading them. When runtime metadata is unavailable, the session reports the fallback estimate and the reason for it.
 
-**Context diagnostics** can verify a model on demand and show the reported per-slot limit, server build when available, advertised and training metadata, resolved limits, saved Pi/OpenCode configuration, and recent Lab token usage. Verified observations are cached by provider and model for diagnostics for up to five minutes. Each launch rechecks the server for changes. Manual overrides and the Apply controls remain available.
+**llama-swap** in front of llama-server is detected automatically from its `/v1/models` listing (server type "llama-swap"):
+- Agent Hub uses the per-request `context_window` that llama-swap discovered from llama-server, never `meta.n_ctx`. That is the total across `--parallel` slots and would overstate the window.
+- Models llama-swap already has in memory are verified with `/props?autoload=false`, which never loads or swaps anything.
+- **Check now** and launches let llama-swap load the model.
+- To change a model's context, edit `--ctx-size` in its `cmd` in llama-swap's `config.yaml`.
+
+**Context & compatibility check** (Models pane) shows every Ollama and OpenAI-compatible model in one table:
+- the context the server really runs, and whether it's verified: read from Ollama's `/api/ps` or llama.cpp's `/props`
+- the window each CLI gets and where it auto-compacts
+- whether the saved Pi/OpenCode configs match
+- tool support and each CLI's Lab result, flagged when the test ran at a different context
+
+Click a model to fix it:
+- **Check now** loads the model and reads its real context.
+- **Use a fixed window** lowers the window (it never goes above what the server runs) and syncs the saved configs.
+- For Ollama, **Create copy** makes a copy of the model with a bigger `num_ctx`, and can use it instead of the original in the CLIs that have it.
+- You can also sync saved configs or run the Lab from there.
+
+**Apply** writes each model's verified context into the saved configs, loading a model once if it has never been checked. Agent Hub detects Ollama's server default context (`OLLAMA_CONTEXT_LENGTH`) when it loads a model without `num_ctx`. Checks are kept in `~/.agent-hub/context-checks.json`, and each launch still re-checks the server.
 
 Enter optional limits as `model ID, context tokens, output tokens, overhead tokens` in the provider editor. Leave the context field blank to follow the verified server window. The optional overhead is an additional per-model compaction reserve. A verified runtime context caps the configured context. Agent Hub reserves the requested output plus a bounded allowance for system prompts, tool schemas and compaction. The CLIs apply their own prompt counting and compaction rules. OpenCode and Cline receive a separate conservative input budget. Codex receives context and compaction settings and uses its own output policy. Changes within a running CLI, including its native model picker, require a fresh launch from Agent Hub to reverify the selection.
 
@@ -151,8 +169,14 @@ Events:
   `ALLOW_SUDO=true` in `.env` if your agents need to install system packages.
 - **Automations and your GitHub token**: automation runs are unattended, so use a fine-grained token limited to the
   repos you watch (Contents, Issues, Pull requests: read/write; Checks: read for CI fixes) rather than a classic `repo` token.
-- **Scrolling and copying**: tmux mouse mode is on. Scroll with the wheel. Hold **Shift**
-  (on macOS, **Option**) while dragging to select text.
+- **Scrolling and copying**: tmux mouse mode is on. Scroll with the wheel, or swipe on a phone. Dragging to select
+  text copies it to your clipboard (clipboard access needs HTTPS). Hold **Shift** (on macOS, **Option**) while
+  dragging to use the browser's own selection instead. **Text view** (in the toolbar, or **⋯** on a phone) shows a
+  session's output and scrollback as plain text you can select and copy anywhere.
+- **Install as an app (PWA)**: open Agent Hub over **HTTPS** (for example its Tailscale address), then use
+  **System → Install**, or on iOS **Share → Add to Home Screen**. The app opens full screen, reopens the terminals
+  you had open, and shows a "can't reach Agent Hub" page that retries by itself when the server is unreachable.
+  Browsers only allow installing (and the service worker) over HTTPS or on localhost.
 - Don't expose port 3870 (or the preview port 3871) to the internet. Use LAN or Tailscale only, since the UI gives shell access.
 - Saved API keys live in `~/.agent-hub/env.sh` (mode 600). Sessions, automations and Arena runs source that file
   instead of copying keys into scripts or command lines.

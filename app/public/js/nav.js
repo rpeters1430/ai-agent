@@ -54,6 +54,13 @@ function initNavRail() {
     if (savedPane && PANE_TITLES[savedPane]) selectPane(savedPane, false);
     if (!isMobile() && localStorage.getItem('paneCollapsed') === '1') $('#app').classList.add('pane-collapsed');
   } catch {}
+  // App shortcuts (installed app: long-press the icon) open a pane with ?pane=…
+  const asked = new URLSearchParams(location.search).get('pane');
+  if (asked && PANE_TITLES[asked]) {
+    selectPane(asked, false);
+    if (isMobile()) openMobileSheet(); else setPaneCollapsed(false);
+    history.replaceState(null, '', location.pathname);
+  }
   const mb = $('#modelsBox');
   if (mb) {
     try { if (localStorage.getItem('modelsBox') === 'closed') mb.open = false; } catch {}

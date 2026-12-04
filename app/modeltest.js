@@ -321,4 +321,8 @@ function register(app, wrap, helpers) {
   }));
 }
 
-module.exports = { register, verdict, buildCliCommand, AGENTS, AGENT_KEYS, SMOKE_TOKEN };
+// Read-only view for the setup check (results is replaced on load/clear, so always read it through this).
+const getResults = () => results;
+const getQueueState = () => ({ queue, running: current && { model: current.model, agent: current.agent } });
+
+module.exports = { register, verdict, buildCliCommand, getResults, getQueueState, AGENTS, AGENT_KEYS, SMOKE_TOKEN };
