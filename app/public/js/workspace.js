@@ -3,7 +3,6 @@ import { OLLAMA_CLIS_ORDER } from './agentinfo.js';
 import { state } from './state.js';
 import { $, api, busy, h, m3Confirm, m3Prompt, setRailBadge, showDialog } from './core.js';
 import { attach, closeTab, launch } from './terminals.js';
-import { ollamaState } from './ollama.js';
 import { toggleWatchRepo, watchedRepoSet } from './automations.js';
 import { openDiffViewer } from './diff.js';
 import { openFileBrowser } from './files.js';
@@ -48,9 +47,6 @@ function agentButtons(repo, wt, small) {
     h('button', { class: 'agent' + (a.installed ? '' : ' dis'), title: a.installed ? `Start ${a.label} in ${repo}${wt ? ` / ${wt}` : ''}` : `${a.label} not installed`,
       onclick: (e) => busy(e.target, () => {
         const model = OLLAMA_CLIS_ORDER.includes(k) ? $('#launchModel').value : '';
-        const avail = [...(ollamaState.applied?.[k] || []), ...(ollamaState.applied?.custom?.[k] || [])];
-        if (model && !avail.includes(model))
-          throw new Error(`${model} isn't configured for ${a.label} yet. Apply it in the Models tab first.`);
         return launch({ agent: k, repo, wt: wt || undefined, yolo: $('#yolo').checked, model: model || undefined });
       }) }, small && k === 'opencode' ? 'OpenCode' : a.label));
 }
@@ -216,8 +212,9 @@ async function loadSessions() {
         s.context.serverWindow && `Server ${s.context.serverWindow.toLocaleString()}`,
         s.context.cli.context && `CLI window ${s.context.cli.context.toLocaleString()}`,
         s.context.cli.input && `input cap ${s.context.cli.input.toLocaleString()}`,
-        s.context.cli.output && `output cap ${s.context.cli.output.toLocaleString()}`,
-      ].filter(Boolean).join(' · '))));
+        s.context.cli.output && `${s.agent === 'cline' ? 'requested output' : 'output cap'} ${s.context.cli.output.toLocaleString()}`,
+      ].filter(Boolean).join(' · ')),
+      s.context?.warning && h('div', { class: 'small muted' }, s.context.warning)));
   }
   const liveKey = sessions.map((s) => `${s.repo}/${s.wt}`).sort().join('|');
   if (liveKey !== lastLiveKey) { lastLiveKey = liveKey; renderLocal(); }

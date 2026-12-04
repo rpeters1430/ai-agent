@@ -28,14 +28,15 @@ function describeContext(ctx, configured, usage, launchSettings) {
   ];
   if (ctx.checkedAt) lines.push(`Last check ${new Date(ctx.checkedAt).toLocaleString()}`);
   if (!ctx.effectiveContext && ctx.lastVerifiedContext) lines.push(`Previously verified ${count(ctx.lastVerifiedContext)} tokens`);
-  if (ctx.error) lines.push(ctx.error);
+  if (ctx.serverBuild) lines.push('Server build ' + ctx.serverBuild);
+  if (ctx.warning) lines.push(ctx.warning);
   if (ctx.effectiveContext && ctx.overrideContext > ctx.effectiveContext) lines.push('The requested override exceeds the server limit and was capped.');
   if (ctx.effectiveContext && ctx.advertisedContext && ctx.effectiveContext !== ctx.advertisedContext) lines.push('Advertised context differs from verified context.');
   if (ctx.effectiveContext && ctx.effectiveContext !== ctx.cliContext) lines.push('CLI budget is below the server limit.');
   for (const [agent, limits] of Object.entries(configured || {})) {
     if (!limits) continue;
     const mismatch = limits.context !== ctx.cliContext || limits.output !== ctx.maxOutputTokens;
-    lines.push(`${agent} configured ${count(limits.context)} context / ${count(limits.output)} output${mismatch ? ' · differs from resolved limits' : ''}`);
+    lines.push(`${agent} saved config ${count(limits.context)} context / ${count(limits.output)} output${mismatch ? ' · differs from resolved limits' : ''}`);
   }
   for (const [agent, limits] of Object.entries(launchSettings || {})) {
     const fields = [

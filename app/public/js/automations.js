@@ -41,7 +41,9 @@ function appliedModels(agentKey) {
   const ac = autoState.models?.custom?.[agentKey] || [];
   const b = (typeof ollamaState !== 'undefined' && ollamaState.applied?.[agentKey]) || [];
   const bc = (typeof ollamaState !== 'undefined' && ollamaState.applied?.custom?.[agentKey]) || [];
-  return [...new Set([...a, ...b, ...ac, ...bc])];
+  const discovered = (ollamaState.models || []).map((model) => model.name);
+  const custom = ollamaState.applied?.availableCustom || autoState.models?.availableCustom || [];
+  return [...new Set([...a, ...b, ...ac, ...bc, ...discovered, ...custom])];
 }
 
 function watchedRepoSet() {

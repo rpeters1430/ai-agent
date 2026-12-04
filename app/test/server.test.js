@@ -203,11 +203,14 @@ test('unknown routes and static UI', async () => {
   assert.equal((await call('GET', '/vendor/xterm/lib/xterm.js', { cookie })).status, 200);
 });
 
-test('verified router window matches the Pi config and the recorded terminal launch', { skip: !hasTmux && 'tmux not installed' }, async (t) => {
+test('simultaneous Pi sessions keep their selected router window', { skip: !hasTmux && 'tmux not installed' }, async (t) => {
+  const windows = { Ornith: 65536, LFM3: 32768 };
   const router = require('node:http').createServer((req, res) => {
-    if (req.url === '/props?model=LFM3-1.7&autoload=true') {
+    const url = new URL(req.url, 'http://localhost');
+    const nCtx = windows[url.searchParams.get('model')];
+    if (url.pathname === '/props' && nCtx && url.searchParams.get('autoload') === 'true') {
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ default_generation_settings: { n_ctx: 32768 } }));
+      res.end(JSON.stringify({ total_slots: 2, default_generation_settings: { n_ctx: nCtx } }));
     } else {
       res.writeHead(404).end();
     }
@@ -217,19 +220,32 @@ test('verified router window matches the Pi config and the recorded terminal lau
   const cookie = await login();
   const save = await call('POST', '/api/providers', { cookie, body: {
     id: 'context-test', kind: 'llamacpp', baseUrl: `http://127.0.0.1:${router.address().port}/v1`,
-    contextWindow: 8192, models: ['LFM3-1.7'],
-    contextOverrides: { 'LFM3-1.7': { maxOutputTokens: 4096, overheadTokens: 2048 } },
+    contextWindow: 8192, models: Object.keys(windows),
+    contextOverrides: { LFM3: { maxOutputTokens: 4096, overheadTokens: 2048 } },
   } });
   assert.equal(save.status, 200, save.text);
-  const launch = await call('POST', '/api/sessions', { cookie, body: { agent: 'pi', model: 'context-test/LFM3-1.7' } });
-  assert.equal(launch.status, 200, launch.text);
-  t.after(() => call('DELETE', `/api/sessions/${launch.json.name}`, { cookie }));
-  const models = JSON.parse(fs.readFileSync(path.join(process.env.HOME, '.pi', 'agent', 'models.json')));
-  const model = models.providers['context-test'].models[0];
-  const listed = (await call('GET', '/api/sessions', { cookie })).json.sessions.find((session) => session.name === launch.json.name);
-  assert.deepEqual(listed.context, launch.json.context);
-  assert.equal(listed.context.serverWindow, 32768);
-  assert.equal(listed.context.cli.context, model.contextWindow);
-  assert.equal(listed.context.cli.output, model.maxTokens);
-  assert.equal(listed.context.cli.compactAt, 26624);
+  const launches = await Promise.all(Object.keys(windows).map((model) =>
+    call('POST', '/api/sessions', { cookie, body: { agent: 'pi', model: `context-test/${model}` } })));
+  for (const launch of launches) {
+    assert.equal(launch.status, 200, launch.text);
+    t.after(() => call('DELETE', `/api/sessions/${launch.json.name}`, { cookie }));
+  }
+  assert.notEqual(launches[0].json.name, launches[1].json.name);
+
+  const hub = path.join(process.env.HOME, '.agent-hub');
+  const models = Object.fromEntries(fs.readdirSync(hub)
+    .filter((name) => name.startsWith('pi-context-'))
+    .map((dir) => JSON.parse(fs.readFileSync(path.join(hub, dir, 'models.json'))).providers['context-test'].models[0])
+    .map((model) => [model.id, model]));
+  assert.ok(!fs.existsSync(path.join(process.env.HOME, '.pi', 'agent', 'models.json')));
+  const listed = (await call('GET', '/api/sessions', { cookie })).json.sessions;
+  for (const [index, id] of Object.keys(windows).entries()) {
+    const launch = launches[index].json;
+    const session = listed.find(({ name }) => name === launch.name);
+    assert.deepEqual(session.context, launch.context);
+    assert.equal(session.context.serverWindow, windows[id]);
+    assert.equal(session.context.cli.context, models[id].contextWindow);
+    assert.equal(session.context.cli.output, models[id].maxTokens);
+  }
+  assert.equal(launches[1].json.context.cli.compactAt, 26624);
 });

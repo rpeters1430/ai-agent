@@ -99,9 +99,8 @@ How it works:
 1. On the Ollama PC: set `OLLAMA_HOST=0.0.0.0`, restart Ollama, and open TCP 11434 in its firewall.
    It's also worth setting `OLLAMA_CONTEXT_LENGTH=32768`, because coding agents need a large context (especially Codex, Qwen Code, OpenCode, and Cline).
 2. In Agent Hub → **Models**: enter `http://<pc-ip>:11434` and click **Connect**, **or** add a `llama.cpp` / LM Studio / vLLM server under **OpenAI-compatible / llama.cpp** with its `/v1` URL and API key.
-3. Open **CLI Compatibility Lab…** to run a **Models × CLIs** verification matrix across Pi, OpenCode, Claude Code, Codex, Qwen Code, and Cline (in either **Full coding edit** mode or **Quick tool smoke** mode). Every test runs under `app/agentstream.js` with loop-guard protection, verifies real tool calls and clean completion, and shows tool-call traces, peak prompt tokens, errors, and diffs. Click **Apply passing** to configure every model on the CLIs it passed on.
-4. Or manually tick models (ideally ones with the **tools** badge and **ctx ≥ 16k**), choose target CLIs, optionally a default, and click **Apply checked models**.
-5. Start any configured CLI from a repo and pick the model in **Local model (Ollama / custom)** (or use it in Automations and Multi-Agent Arena).
+3. Pick the model in **Local model (Ollama / custom)** and launch the CLI from a repo. The same models are available in Automations and Multi-Agent Arena.
+4. Optionally open **CLI Compatibility Lab…** to test tool calling and review traces, peak prompt tokens, errors, and diffs. Use **Apply passing** or **Apply checked models** when you want persistent CLI configuration or defaults.
 
 **Browse & pull…** opens the ollama.com library, filtered to *agent-ready* (tool-calling) models by default.
 Each model shows its capabilities (tools / thinking / vision / embedding / cloud) and a plain-English line on what
@@ -109,9 +108,13 @@ it can do in Agent Hub. **Show versions** lists each size with its download size
 
 The panel shows each model's effective context size (and warns when Ollama's live loaded `/api/ps` context is smaller than `serverCtx`). If it's small (yellow), click **Make agent-ready copy** to create `<model>-ctx32k` on the Ollama server with `num_ctx 32768`.
 
-Generated config: `~/.config/opencode/opencode.json`, `~/.pi/agent/models.json` (+ `settings.json`), `~/.codex/config.toml` (provider `ollama-hub`), and per-session env/flag injection for Claude Code (`ANTHROPIC_BASE_URL`), Qwen Code (`--auth-type openai`), and Cline (`CLINE_DIR` + `cline auth`) so cloud auth remains untouched when using agent defaults. Test results are persisted in `~/.agent-hub/model-tests.json`.
+Manual Apply writes the saved Pi, OpenCode, and Codex configuration or records CLI defaults, depending on the selected targets. Test results are stored in `~/.agent-hub/model-tests.json`.
 
-For a llama.cpp router, set **Server type** to **llama.cpp** and use the OpenAI API URL, such as `http://192.168.50.163:9292/v1`. Discovery lists models without loading them. Agent Hub requests `/props?model=…&autoload=true` for the selected model at launch and in the Compatibility Lab. Launch requires a successful runtime check. **Context diagnostics** can verify one model on demand and show the server's per-sequence limit, advertised and training metadata, resolved limits, saved Pi/OpenCode configuration, and the latest Lab token usage when available. Runtime observations are held in memory and expire after five minutes. The server's total KV allocation is shown as unknown when the endpoint only reports per-sequence capacity.
+Select a CLI and a model to start a session. Agent Hub checks the selected model before each launch, calculates its input and output budgets, and supplies session-specific configuration to Pi, OpenCode, Claude Code, Codex, Qwen Code, or Cline. The same checks run for Compatibility Lab tests and automations. Supported CLIs compact conversation history using their own mechanisms.
+
+For a llama.cpp router, use the OpenAI API URL, such as `http://192.168.50.163:9292/v1`. Agent Hub detects llama.cpp and requests `/props?model=…` for the selected model. Discovery lists available models without loading them. When runtime metadata is unavailable, the session reports the fallback estimate and the reason for it.
+
+**Context diagnostics** can verify a model on demand and show the reported per-slot limit, server build when available, advertised and training metadata, resolved limits, saved Pi/OpenCode configuration, and recent Lab token usage. Verified observations are cached by provider and model for diagnostics for up to five minutes. Each launch rechecks the server for changes. Manual overrides and the Apply controls remain available.
 
 Enter optional limits as `model ID, context tokens, output tokens, overhead tokens` in the provider editor. Leave the context field blank to follow the verified server window. The optional overhead is an additional per-model compaction reserve. A verified runtime context caps the configured context. Agent Hub reserves the requested output plus a bounded allowance for system prompts, tool schemas and compaction. The CLIs apply their own prompt counting and compaction rules. OpenCode and Cline receive a separate conservative input budget. Codex receives context and compaction settings and uses its own output policy. Changes within a running CLI, including its native model picker, require a fresh launch from Agent Hub to reverify the selection.
 
