@@ -1,6 +1,6 @@
 services:
   agent-hub:
-    image: ${AGENT_HUB_IMAGE:-ghcr.io/rpeters1430/ai-agent:latest@sha256:bab82245423a0386c12f075ce31a4e7fdac88c18fa084d376783f6a1af8cd2a6}
+    image: ${AGENT_HUB_IMAGE:-ghcr.io/rpeters1430/ai-agent:latest@sha256:30f904275f12cc32b38fc96056c1efcc991f8ae1bd6055753da73e46dccfec72}
     container_name: agent-hub
     hostname: agent-hub
     shm_size: "1gb"
