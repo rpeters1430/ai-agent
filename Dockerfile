@@ -1,6 +1,6 @@
 # AI coding agents workstation: Claude Code, Codex, OpenCode, Pi, Antigravity (agy),
 # Gemini CLI, Qwen Code, Cline CLI (cline) + GitHub CLI + browser terminal UI.
-FROM node:26-bookworm@sha256:004bcd5f996f4775dd5b51b28043caed30a246c4f4f4037dd4b4de32187220d4
+FROM node:26-bookworm@sha256:6b66aa7127c32ec7d85f8848f27144d574d5a8dae9616489ade726b912329eae
 
 ARG PUID=1000
 ARG PGID=10
