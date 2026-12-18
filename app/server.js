@@ -221,23 +221,25 @@ async function validBranch(dir, b) {
   return (await run('git', ['-C', dir, 'check-ref-format', '--branch', b])).ok;
 }
 
-async function listWorktrees(repo) {
+async function listWorktrees(repo, knownMainBranch) {
   const dir = repoDir(repo);
-  const r = await run('git', ['-C', dir, 'worktree', 'list', '--porcelain']);
+  const r = await run('git', ['--no-optional-locks', '-C', dir, 'worktree', 'list', '--porcelain']);
   if (!r.ok) return [];
   const base = path.join(WT_ROOT, repo) + path.sep;
   const blocks = r.stdout.split('\n\n').map((b) => Object.fromEntries(b.split('\n').filter(Boolean).map((l) => {
     const i = l.indexOf(' '); return i < 0 ? [l, true] : [l.slice(0, i), l.slice(i + 1)];
   })));
-  const mainBranch = (await run('git', ['-C', dir, 'symbolic-ref', '--short', '-q', 'HEAD'])).stdout.trim();
+  const mainBranch = knownMainBranch !== undefined
+    ? knownMainBranch
+    : (await run('git', ['--no-optional-locks', '-C', dir, 'symbolic-ref', '--short', '-q', 'HEAD'])).stdout.trim();
   return Promise.all(blocks.filter((b) => b.worktree && b.worktree.startsWith(base)).map(async (b) => {
     const wdir = b.worktree;
     const branch = b.branch ? b.branch.replace(/^refs\/heads\//, '') : '(detached)';
     if (b.prunable || !fs.existsSync(wdir)) return { name: path.basename(wdir), branch, missing: true };
     const [st, ahead, up] = await Promise.all([
-      run('git', ['-C', wdir, 'status', '--porcelain']),
-      mainBranch ? run('git', ['-C', wdir, 'rev-list', '--count', `${mainBranch}..HEAD`]) : Promise.resolve({ ok: false }),
-      run('git', ['-C', wdir, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']),
+      run('git', ['--no-optional-locks', '-C', wdir, 'status', '--porcelain']),
+      mainBranch ? run('git', ['--no-optional-locks', '-C', wdir, 'rev-list', '--count', `${mainBranch}..HEAD`]) : Promise.resolve({ ok: false }),
+      run('git', ['--no-optional-locks', '-C', wdir, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']),
     ]);
     return {
       name: path.basename(wdir), branch,
@@ -248,11 +250,15 @@ async function listWorktrees(repo) {
   }));
 }
 
+let ghTokenCache = { t: 0, token: '' };
 async function githubToken() {
   if (process.env.GH_TOKEN) return process.env.GH_TOKEN;
   if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
+  if (ghTokenCache.token && Date.now() - ghTokenCache.t < 60 * 1000) return ghTokenCache.token;
   const r = await run('gh', ['auth', 'token']);
-  return r.ok ? r.stdout.trim() : '';
+  const tok = r.ok ? r.stdout.trim() : '';
+  ghTokenCache = { t: Date.now(), token: tok };
+  return tok;
 }
 
 const tmuxName = (s) => s.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 60);
@@ -351,34 +357,44 @@ app.post('/api/oauth-callback', wrap(async (req, res) => {
   throw new Error(`Nothing is waiting on port ${port} (${last}). The login may have timed out or been closed: start it again and paste the new address.`);
 }));
 
+let githubStatusCache = { t: 0, token: '', github: null };
 app.get('/api/status', wrap(async (req, res) => {
   const agents = Object.fromEntries(Object.entries(AGENTS).map(([k, a]) => [k, { label: a.label, installed: isBinInstalled(a.bin), yolo: !!a.yolo }]));
   const token = await githubToken();
   let github = { connected: false };
   if (token) {
-    const r = await fetch('https://api.github.com/user', { headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'agent-hub' }, signal: AbortSignal.timeout(15000) });
-    if (r.ok) { const u = await r.json(); github = { connected: true, login: u.login, avatar: u.avatar_url, source: process.env.GH_TOKEN || process.env.GITHUB_TOKEN ? 'token' : 'gh' }; }
+    if (githubStatusCache.github && githubStatusCache.token === token && Date.now() - githubStatusCache.t < 5 * 60 * 1000) {
+      github = githubStatusCache.github;
+    } else {
+      const r = await fetch('https://api.github.com/user', { headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'agent-hub' }, signal: AbortSignal.timeout(8000) }).catch(() => null);
+      if (r?.ok) {
+        const u = await r.json();
+        github = { connected: true, login: u.login, avatar: u.avatar_url, source: process.env.GH_TOKEN || process.env.GITHUB_TOKEN ? 'token' : 'gh' };
+        githubStatusCache = { t: Date.now(), token, github };
+      }
+    }
   }
   res.json({ agents, github, logins: Object.fromEntries(Object.entries(LOGINS).map(([k, v]) => [k, v.label])) });
 }));
 
 // Local repositories in the workspace
 app.get('/api/repos/local', wrap(async (req, res) => {
-  const entries = fs.existsSync(WORKSPACE) ? fs.readdirSync(WORKSPACE, { withFileTypes: true }) : [];
+  const entries = fs.existsSync(WORKSPACE) ? await fs.promises.readdir(WORKSPACE, { withFileTypes: true }) : [];
   const dirs = entries.filter((e) => e.isDirectory() && SAFE_NAME.test(e.name) && !e.name.startsWith('.'));
   const repos = await mapLimit(dirs, 4, async (e) => {
     const dir = path.join(WORKSPACE, e.name);
     const isGit = fs.existsSync(path.join(dir, '.git'));
     if (!isGit) return { name: e.name, git: false };
     const [br, st, rem, ab] = await Promise.all([
-      run('git', ['-C', dir, 'symbolic-ref', '--short', '-q', 'HEAD']),
-      run('git', ['-C', dir, 'status', '--porcelain']),
-      run('git', ['-C', dir, 'remote', 'get-url', 'origin']),
-      run('git', ['-C', dir, 'rev-list', '--left-right', '--count', '@{upstream}...HEAD']),
+      run('git', ['--no-optional-locks', '-C', dir, 'symbolic-ref', '--short', '-q', 'HEAD']),
+      run('git', ['--no-optional-locks', '-C', dir, 'status', '--porcelain']),
+      run('git', ['--no-optional-locks', '-C', dir, 'remote', 'get-url', 'origin']),
+      run('git', ['--no-optional-locks', '-C', dir, 'rev-list', '--left-right', '--count', '@{upstream}...HEAD']),
     ]);
+    const branch = br.stdout.trim();
     const [behind, ahead] = ab.ok ? ab.stdout.trim().split(/\s+/).map(Number) : [0, 0];
-    const worktrees = await listWorktrees(e.name).catch(() => []);
-    return { name: e.name, git: true, branch: br.stdout.trim(), dirty: st.stdout.split('\n').filter(Boolean).length, remote: rem.stdout.trim(), ahead, behind, worktrees };
+    const worktrees = await listWorktrees(e.name, branch).catch(() => []);
+    return { name: e.name, git: true, branch, dirty: st.stdout.split('\n').filter(Boolean).length, remote: rem.stdout.trim(), ahead, behind, worktrees };
   });
   repos.sort((a, b) => a.name.localeCompare(b.name));
   res.json({ repos });

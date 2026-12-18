@@ -6,8 +6,11 @@ import { closeMobileSheet } from './nav.js';
 
 // System section: CLI versions/updates and notification settings (uses h, api, busy, attach, loadSessions, sessions, open from app.js)
 
+let lastToolsData = null;
+
 async function loadTools(fresh) {
   const d = await api('GET', '/api/tools' + (fresh ? '?fresh=1' : ''));
+  lastToolsData = d;
   const box = $('#tools'); box.replaceChildren();
   for (const t of d.tools) {
     box.append(h('div', { class: 'tool-row' },
@@ -65,7 +68,15 @@ const notifyBody = (f) => ({
 
 // Start-up code (wires the UI). main.js calls this once every module has loaded.
 function init() {
-  $('#updateAll').addEventListener('click', (e) => busy(e.target, () => runUpdate(null)));
+  $('#updateAll').addEventListener('click', (e) => busy(e.target, async () => {
+    if (lastToolsData?.updating) {
+      await loadSessions();
+      attach(lastToolsData.session, 'Update CLIs');
+      return;
+    }
+    const outdated = (lastToolsData?.tools || []).filter((t) => t.outdated).map((t) => t.key);
+    await runUpdate(outdated.length ? outdated : null);
+  }));
   $('#refreshTools').addEventListener('click', (e) => busy(e.target, () => loadTools(true)));
   $('#resetTools').addEventListener('click', (e) => busy(e.target, async () => {
     if (!(await m3Confirm('Reset CLIs to image versions', 'Remove the updated CLIs (and anything else installed with npm -g) from ~/.local/tools and go back to the versions built into the image?', { okLabel: 'Reset', danger: true }))) return;

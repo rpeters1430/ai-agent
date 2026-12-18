@@ -27,8 +27,8 @@ async function start() {
   await loadStatus();
   await Promise.all([loadLocal(), loadSessions(), loadOllama().catch(() => {}), typeof loadAuto === 'function' ? loadAuto().catch(() => {}) : null]);
   if (typeof loadTools === 'function') {
-    // Check every CLI for updates on each page load (asks npm for the latest versions, skipping the server cache).
-    loadTools(true).then((d) => {
+    // Check every CLI for updates on page load (uses the server's 10m cache; Refresh button forces fresh=1).
+    loadTools(false).then((d) => {
       const outdated = (d?.tools || []).filter((t) => t.outdated);
       if (outdated.length && !d.updating && typeof showNoticeToast === 'function') {
         showNoticeToast(`${outdated.length} CLI update${outdated.length > 1 ? 's' : ''} available`,
