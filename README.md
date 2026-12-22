@@ -25,6 +25,12 @@ To build locally instead (for example to test uncommitted changes or custom `INS
 docker compose -f docker-compose.yaml -f docker-compose.build.yaml up -d --build
 ```
 
+For lower-memory NAS devices (such as a stock 8 GB UGREEN DXP4800 Pro), use the slim NAS override ([`Dockerfile.nas`](Dockerfile.nas) + [`docker-compose.nas.yaml`](docker-compose.nas.yaml)), which uses `bookworm-slim`, drops Chromium/media tools/compilers from the final image, lowers `/dev/shm` to `128m`, caps RAM/CPU, and mounts `/tmp` in `tmpfs`:
+
+```bash
+docker compose -f docker-compose.yaml -f docker-compose.nas.yaml up -d --build
+```
+
 Open `http://<nas-ip>:3870` (or through Tailscale via the docktail label `agents`).
 
 ## Connecting accounts
