@@ -1,7 +1,7 @@
 # Slim NAS-optimized build of Agent Hub (multi-stage, bookworm-slim, no Chromium/media/compilers).
 # Build via: docker compose -f docker-compose.yaml -f docker-compose.nas.yaml up -d --build
 
-FROM node:26-bookworm-slim AS app-builder
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS app-builder
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 make g++ \
@@ -12,7 +12,7 @@ RUN npm ci --omit=dev \
  && npm cache clean --force \
  && rm -rf /root/.npm/_cacache
 
-FROM node:26-bookworm-slim
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 
 ARG PUID=1000
 ARG PGID=10
